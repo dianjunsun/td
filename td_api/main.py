@@ -168,6 +168,14 @@ class FillEdit(BaseModel):
     owner_id: str = ""
 
 
+class DividendIn(BaseModel):
+    action_date: str
+    prev_close: float
+    cash_per_ten: float = 0
+    bonus_per_ten: float = 0
+    owner_id: str = ""
+
+
 class WatchIn(BaseModel):
     code: str
     name: str = ""
@@ -476,6 +484,21 @@ def create_app() -> FastAPI:
     def withdraw_fill(request: Request, fill_id: int, owner_id: str = ""):
         user, service = open_book(request, owner_id)
         return service.withdraw_fill(fill_id, actor=(user.id, user.username))
+
+    @app.post("/api/positions/{plan_id}/actions")
+    def record_dividend(request: Request, plan_id: int, body: DividendIn):
+        user, service = open_book(request, body.owner_id)
+        return service.record_dividend(plan_id, body.model_dump(), actor=(user.id, user.username))
+
+    @app.patch("/api/positions/actions/{action_id}")
+    def edit_dividend(request: Request, action_id: int, body: DividendIn):
+        user, service = open_book(request, body.owner_id)
+        return service.update_dividend(action_id, body.model_dump(), actor=(user.id, user.username))
+
+    @app.post("/api/positions/actions/{action_id}/withdraw")
+    def withdraw_dividend(request: Request, action_id: int, owner_id: str = ""):
+        user, service = open_book(request, owner_id)
+        return service.withdraw_dividend(action_id, actor=(user.id, user.username))
 
     @app.get("/api/capital")
     def capital(request: Request, owner_id: str = ""):

@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { Gate } from "../App";
 import { api } from "../api";
 import { ASSETS, money, pct, px, shares } from "../format";
-import type { Fill, Listing, Plan, RuleParams, Snapshot } from "../types";
+import type { CorpAction, Fill, Listing, Plan, RuleParams, Snapshot } from "../types";
 
 const REFRESH = [3000, 5000, 15000, 30000, 60000, 0] as const;
 const NAME_CACHE = "td-symbol-names";
@@ -16,18 +16,23 @@ type Live = {
 };
 
 type Person = { id: string; username: string; admin: boolean };
+type BookSnap = { person: Person; snap: Snapshot };
+const ALL = "*";
 
 export function PositionsPage({ gate }: { gate: Gate }) {
   const [owner, setOwner] = useState("");
   const [people, setPeople] = useState<Person[]>([]);
   const [foreign, setForeign] = useState<Snapshot | null>(null);
-  const snap = owner ? foreign : gate.snap;
+  const [foreigns, setForeigns] = useState<BookSnap[]>([]);
+  const combined = owner === ALL;
+  const snap = combined || !owner ? (combined ? null : gate.snap) : foreign;
   const plans = [...(snap?.plans || [])].sort((a, b) => Number(b.view.shares > 0) - Number(a.view.shares > 0));
-  const [selected, setSelected] = useState<number | "book" | "new">(gate.draft ? "new" : "book");
+  const [selected, setSelected] = useState<number | "new" | `c:${string}` | null>(gate.draft ? "new" : "new");
   const [live, setLive] = useState<Record<string, number>>({});
   const [refreshedAt, setRefreshedAt] = useState("");
   const [pulling, setPulling] = useState(false);
   const [refreshMs, setRefreshMs] = useState(storedRefresh);
+  const [draftCode, setDraftCode] = useState("");
   const plan = typeof selected === "number" ? plans.find((item) => item.id === selected) || null : null;
 
   useEffect(() => {
@@ -42,14 +47,33 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   useEffect(() => {
     if (!owner) {
       setForeign(null);
+      setForeigns([]);
       return;
     }
-    api<Snapshot>(`/api/snapshot?as_of=${gate.asOf}&user_id=${encodeURIComponent(owner)}`)
-      .then(setForeign)
-      .catch((error) => gate.report(error));
-  }, [owner, gate.asOf, gate.snap]);
+    let stopped = false;
+    if (owner === ALL) {
+      if (!people.length) return;
+      Promise.all(people.map(async (person) => {
+        const data = await api<Snapshot>(`/api/snapshot?as_of=${gate.asOf}&user_id=${encodeURIComponent(person.id)}`);
+        return { person, snap: data };
+      }))
+        .then((rows) => { if (!stopped) setForeigns(rows); })
+        .catch((error) => { if (!stopped) gate.report(error); });
+    } else {
+      setForeigns([]);
+      api<Snapshot>(`/api/snapshot?as_of=${gate.asOf}&user_id=${encodeURIComponent(owner)}`)
+        .then((data) => { if (!stopped) setForeign(data); })
+        .catch((error) => { if (!stopped) gate.report(error); });
+    }
+    return () => { stopped = true; };
+  }, [owner, people, gate.asOf, gate.snap]);
 
-  const heldCodes = [...new Set(plans.filter((item) => /^\d{6}$/.test(item.code)).map((item) => item.code))].join(",");
+  const quotePlans = combined ? foreigns.flatMap((item) => item.snap.plans) : plans;
+  const draftQuote = /^\d{6}$/.test(positionCode(draftCode)) ? positionCode(draftCode) : "";
+  const heldCodes = [...new Set([
+    ...quotePlans.filter((item) => /^\d{6}$/.test(item.code) && (!combined || item.view.shares > 0)).map((item) => item.code),
+    draftQuote,
+  ].filter(Boolean))].join(",");
   async function fetchQuotes() {
     const codes = heldCodes ? heldCodes.split(",").filter(Boolean) : [];
     if (!codes.length || !gate.quoteSource) throw new Error("没有可以按行情更新的股票");
@@ -93,6 +117,14 @@ export function PositionsPage({ gate }: { gate: Gate }) {
       await gate.reload(day);
       return;
     }
+    if (owner === ALL) {
+      const rows = await Promise.all(people.map(async (person) => {
+        const data = await api<Snapshot>(`/api/snapshot?as_of=${day || gate.asOf}&user_id=${encodeURIComponent(person.id)}`);
+        return { person, snap: data };
+      }));
+      setForeigns(rows);
+      return;
+    }
     const data = await api<Snapshot>(`/api/snapshot?as_of=${day || gate.asOf}&user_id=${encodeURIComponent(owner)}`);
     setForeign(data);
   }
@@ -115,20 +147,51 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   }
 
   const sourceLabel = gate.quoteSources.find((item) => item.id === gate.quoteSource)?.label || "";
-  const params = snap?.rule.params ?? gate.snap.rule.params;
+  const params = (combined ? gate.snap : snap)?.rule.params ?? gate.snap.rule.params;
   const open = plans.filter((item) => item.view.shares > 0);
-  const rows = open.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
-  const totalValue = rows.reduce((sum, item) => sum + (item.live.value || 0), 0);
-  const totalPnl = rows.reduce((sum, item) => sum + (item.live.pnl || 0), 0);
-  const totalPct = rate(totalPnl, costOf(rows));
+  const merged = combined ? mergeBooks(foreigns, live) : null;
+  const rows = merged ? merged.rows : open.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
+  const combinedCode = typeof selected === "string" && selected.startsWith("c:") ? selected.slice(2) : "";
+  const combinedRow = merged?.rows.find((row) => row.plan.code === combinedCode) || null;
+  const account = merged
+    ? { ...gate.snap.account, cash: merged.cash, regime_cap: merged.regimeCap ?? 0 }
+    : snap?.account ?? null;
+  const activeCode = combinedRow?.plan.code || plan?.code || positionCode(draftCode);
+  const showForm = !combined && !combinedRow && !(owner && !foreign && typeof selected === "number");
 
   return (
-    <div className="book">
+    <div className="positions">
+      <Cockpit
+        rows={rows}
+        parts={merged?.parts}
+        account={account}
+        params={params}
+        refreshMs={refreshMs}
+        refreshedAt={refreshedAt}
+        source={sourceLabel}
+        pulling={pulling}
+        combined={combined}
+        regimeNote={merged && merged.regimeCap == null ? "各账本上限不同" : undefined}
+        bookCount={foreigns.length}
+        admin={gate.admin}
+        emptyHint={combined && !foreigns.length ? "正在汇总各账本…" : undefined}
+        activeCode={activeCode}
+        onRefresh={chooseRefresh}
+        onUpdate={updateNow}
+        onOpenCash={combined ? undefined : () => gate.go("cash")}
+        onOpen={(id) => {
+          const row = rows.find((item) => item.plan.id === id);
+          if (combined && row) setSelected(`c:${row.plan.code}`);
+          else setSelected(id);
+        }}
+      />
+      <div className={`book${showForm || combinedRow || (owner && !foreign && typeof selected === "number") ? "" : " solo"}`}>
       <section className="card picks">
         {gate.admin ? (
           <label>账本
-            <select value={owner} onChange={(event) => { setOwner(event.target.value); setSelected("book"); }}>
+            <select value={owner} onChange={(event) => { const next = event.target.value; setOwner(next); setSelected(next === ALL ? null : "new"); }}>
               <option value="">我的</option>
+              <option value={ALL}>全部</option>
               {people.filter((item) => item.username).map((item) => (
                 <option key={item.id} value={item.id}>{item.username}</option>
               ))}
@@ -136,17 +199,29 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           </label>
         ) : null}
         <div className="pick-list">
-        <button className={`pick ${selected === "book" ? "active" : ""}`} onClick={() => setSelected("book")}>
-          <span className="pick-head"><strong>总仓位</strong></span>
-          <span className="pick-facts">
-            <span><span>持仓</span><b>{open.length} 只</b></span>
-            <span><span>市值</span><b>{money(totalValue)}</b></span>
-            <span><span>盈亏</span><b className={tone(totalPnl)}>{money(totalPnl)}</b></span>
-            <span><span>盈亏比例</span><b className={tone(totalPct)}>{pct(totalPct)}</b></span>
-          </span>
-        </button>
-        <button className={`pick ${selected === "new" ? "active" : ""}`} onClick={() => setSelected("new")}>记新仓位</button>
-        {plans.map((item) => {
+        {combined ? null : <button className={`pick ${selected === "new" || selected == null ? "active" : ""}`} onClick={() => setSelected("new")}>记新仓位</button>}
+        {merged ? merged.rows.map((row) => {
+          const item = row.plan;
+          const stats = row.live;
+          const key = `c:${item.code}` as const;
+          return (
+            <button key={key} className={`pick ${selected === key ? "active" : ""}`} onClick={() => setSelected(key)}>
+              <span className="pick-head">
+                <strong>{item.code}</strong>
+                <span>{item.name}</span>
+              </span>
+              <span className="pick-facts">
+                <span><span>谁持有</span><b>{row.holders?.map((holder) => holder.username).join("、")}</b></span>
+                <span><span>股数</span><b>{shares(item.view.shares)}</b></span>
+                <span><span>成本</span><b>{px(item.view.c)}</b></span>
+                <span><span>现价</span><b>{px(stats.price)}</b></span>
+                <span><span>市值</span><b>{money(stats.value)}</b></span>
+                <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
+                <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
+              </span>
+            </button>
+          );
+        }) : plans.map((item) => {
           const stats = liveOf(item, live[item.code], params.anchor_multiple);
           return (
             <button key={item.id} className={`pick ${plan?.id === item.id ? "active" : ""}`} onClick={() => setSelected(item.id)}>
@@ -159,22 +234,23 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
-                <span><span>相对成本</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
+                <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
                 <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
-                <span><span>回撤</span><b className={tone(stats.drawdown)}>{pct(stats.drawdown)}</b></span>
               </span>
             </button>
           );
         })}
         </div>
       </section>
-      {selected === "book" ? (
-        <Cockpit rows={rows} account={snap?.account ?? null} params={params} refreshMs={refreshMs} refreshedAt={refreshedAt} source={sourceLabel} pulling={pulling} onRefresh={chooseRefresh} onUpdate={updateNow} onOpenCash={() => gate.go("cash")} onOpen={(id) => setSelected(id)} />
-      ) : (
+      {combinedRow ? (
+        <Holders row={combinedRow} onOpen={(ownerId, planId) => { setOwner(ownerId); setSelected(planId); }} />
+      ) : owner && !foreign && typeof selected === "number" ? (
+        <section className="card"><p className="hint">正在打开这个账本…</p></section>
+      ) : showForm ? (
         <PositionForm
           key={`${owner}-${plan?.id ?? "new"}-${gate.draft?.code || ""}`}
           gate={gate}
-          plan={selected === "new" ? null : plan}
+          plan={selected === "new" || selected == null ? null : plan}
           owner={owner}
           reload={reload}
           quotePrice={plan ? live[plan.code] : undefined}
@@ -182,26 +258,46 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           refreshedAt={refreshedAt}
           source={sourceLabel}
           onRefresh={chooseRefresh}
+          rows={rows}
+          cash={account?.cash ?? 0}
+          quotes={live}
+          anchorMultiple={params.anchor_multiple}
+          onDraftCode={setDraftCode}
         />
-      )}
+      ) : null}
+      </div>
     </div>
   );
 }
 
-type Row = { plan: Plan; live: Live };
-type SortKey = "value" | "pnl" | "swing" | "drawdown" | "shares" | "cost" | "price";
+type Holder = {
+  username: string;
+  ownerId: string;
+  planId: number;
+  plan: Plan;
+  live: Live;
+};
+type Row = { plan: Plan; live: Live; holders?: Holder[] };
+type SortKey = "value" | "pnl" | "swing" | "shares" | "cost" | "price" | "bookWeight" | "assetWeight";
 
-function Cockpit({ rows, account, params, refreshMs, refreshedAt, source, pulling, onRefresh, onUpdate, onOpenCash, onOpen }: {
+function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, activeCode, onRefresh, onUpdate, onOpenCash, onOpen }: {
   rows: Row[];
+  parts?: Row[];
   account: Snapshot["account"] | null;
   params: RuleParams;
   refreshMs: number;
   refreshedAt: string;
   source: string;
   pulling: boolean;
+  combined?: boolean;
+  regimeNote?: string;
+  bookCount?: number;
+  admin?: boolean;
+  emptyHint?: string;
+  activeCode?: string;
   onRefresh: (next: number) => void;
   onUpdate: () => void;
-  onOpenCash: () => void;
+  onOpenCash?: () => void;
   onOpen: (id: number) => void;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("value");
@@ -214,11 +310,12 @@ function Cockpit({ rows, account, params, refreshMs, refreshedAt, source, pullin
   const assets = cash + value;
   const base = assets > 0 ? assets : 0;
   const baseLabel = "占总资产";
-  const sorted = [...rows].sort((a, b) => compareRow(a, b, sortKey, sortDir));
-  const types = groupRows(rows, (plan) => plan.asset_type, (plan) => plan.asset_label, (plan) => params.asset_caps[plan.asset_type] ?? plan.asset_cap);
-  const industries = groupRows(rows, (plan) => plan.industry, (plan) => plan.industry, () => params.industry_cap);
-  const themes = groupRows(rows, (plan) => plan.theme, (plan) => plan.theme, () => params.industry_cap);
-  const high = rows.filter((item) => item.plan.high_vol);
+  const sorted = [...rows].sort((a, b) => compareRow(a, b, sortKey, sortDir, value, base));
+  const grouped = parts ?? rows;
+  const types = groupRows(grouped, (plan) => plan.asset_type, (plan) => plan.asset_label, (plan) => params.asset_caps[plan.asset_type] ?? plan.asset_cap);
+  const industries = groupRows(grouped, (plan) => plan.industry, (plan) => plan.industry, () => params.industry_cap);
+  const themes = groupRows(grouped, (plan) => plan.theme, (plan) => plan.theme, () => params.industry_cap);
+  const high = grouped.filter((item) => item.plan.high_vol);
   function toggle(key: SortKey) {
     if (sortKey === key) setSortDir((dir) => dir === "desc" ? "asc" : "desc");
     else {
@@ -237,63 +334,226 @@ function Cockpit({ rows, account, params, refreshMs, refreshedAt, source, pullin
         </div>
       </div>
       <h3>资金盘</h3>
-      <p className="hint">总资产按当前现金加上持仓市值计算。现金在现金页按出资人和时间管理。</p>
+      <p className="hint">
+        {combined
+          ? (bookCount
+            ? `这是 ${bookCount} 个账本的现金和持仓加在一起。同一只股票按股数加总，成本按持股加权。分类上限用的是你自己的规则。`
+            : "正在汇总各账本…")
+          : admin
+            ? "总资产按当前现金加上持仓市值计算。现金在现金页按出资人和时间管理。左上角选「全部」，看所有人加在一起。"
+            : "总资产按当前现金加上持仓市值计算。现金在现金页按出资人和时间管理。"}
+      </p>
       <div className="summary">
         <div><div className="hint">总资产</div><div className="stat">{money(assets)}</div><div className="hint">现金 + 持仓市值</div></div>
         <div>
           <div className="hint">现金</div>
           <div className="stat">{money(cash)}</div>
-          <button className="btn secondary" type="button" onClick={onOpenCash}>管理现金</button>
+          {onOpenCash ? <button className="btn secondary" type="button" onClick={onOpenCash}>管理现金</button> : <div className="hint">各账本相加</div>}
         </div>
         <div><div className="hint">持仓市值</div><div className="stat">{money(value)}</div><div className="hint">{rows.length} 只</div></div>
-        <div><div className="hint">仓位</div><div className="stat">{pct(base > 0 ? value / base : null)}</div><div className="hint">上限 {pct(account?.regime_cap)}</div></div>
+        <div><div className="hint">仓位</div><div className="stat">{pct(base > 0 ? value / base : null)}</div><div className="hint">{regimeNote || `上限 ${pct(account?.regime_cap)}`}</div></div>
         <div><div className="hint">浮动盈亏</div><div className={`stat ${tone(pnl)}`}>{money(pnl)}</div></div>
         <div><div className="hint">盈亏比例</div><div className={`stat ${tone(pnlPct)}`}>{pct(pnlPct)}</div><div className="hint">相对持仓成本 {money(cost)}</div></div>
       </div>
-      <h3>分类仓位</h3>
-      <GroupTable title="股票类型" rows={types} base={base} baseLabel={baseLabel} />
-      <GroupTable title="行业" rows={industries} base={base} baseLabel={baseLabel} />
-      <GroupTable title="主题" rows={themes} base={base} baseLabel={baseLabel} />
-      {high.length ? (
-        <p className="hint">
-          高波动合计 {money(high.reduce((sum, item) => sum + (item.live.value || 0), 0))}
-          ，{baseLabel} {pct(base > 0 ? high.reduce((sum, item) => sum + (item.live.value || 0), 0) / base : null)}
-          ，上限 {pct(params.high_vol_group_cap)}。
-        </p>
+      <Fold title="分类仓位">
+        <GroupTable title="股票类型" rows={types} base={base} baseLabel={baseLabel} />
+        <GroupTable title="行业" rows={industries} base={base} baseLabel={baseLabel} />
+        <GroupTable title="主题" rows={themes} base={base} baseLabel={baseLabel} />
+        {high.length ? (
+          <p className="hint">
+            高波动合计 {money(high.reduce((sum, item) => sum + (item.live.value || 0), 0))}
+            ，{baseLabel} {pct(base > 0 ? high.reduce((sum, item) => sum + (item.live.value || 0), 0) / base : null)}
+            ，上限 {pct(params.high_vol_group_cap)}。
+          </p>
+        ) : null}
+        <p className="hint">{refreshText(refreshMs, source, refreshedAt)}{combined ? "点进某一只，看各人分别持有多少。" : "点进某一只看成交。"}占总仓位是这只市值占全部持仓市值，占总资产是占现金加持仓市值。</p>
+        <div className="table-wrap">
+          <table className="board">
+            <thead>
+              <tr>
+                <th>股票</th>
+                <SortHead label="股数" k="shares" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="成本" k="cost" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="现价" k="price" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="涨跌幅" k="swing" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="持有市值" k="value" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="占总仓位" k="bookWeight" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="占总资产" k="assetWeight" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map(({ plan, live: stats, holders }) => (
+                <tr key={plan.id} className={activeCode && plan.code === activeCode ? "active" : ""} onClick={() => onOpen(plan.id)}>
+                  <td>{plan.name}<div className="hint">{plan.code} · {plan.asset_label}{holders?.length ? ` · ${holders.map((holder) => holder.username).join("、")}` : ""}</div></td>
+                  <td className="num">{shares(plan.view.shares)}</td>
+                  <td className="num">{px(plan.view.c)}</td>
+                  <td className="num">{px(stats.price)}</td>
+                  <td className={`num ${tone(stats.swing)}`}>{pct(stats.swing)}</td>
+                  <td className={`num ${tone(stats.pnl)}`}>{money(stats.pnl)}</td>
+                  <td className="num">{money(stats.value)}</td>
+                  <td className="num">{pct(value > 0 && stats.value != null ? stats.value / value : null)}</td>
+                  <td className="num">{pct(base > 0 && stats.value != null ? stats.value / base : null)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {rows.length === 0 ? <p className="hint">{emptyHint || "还没有持仓。"}</p> : null}
+      </Fold>
+      {rows.some((row) => row.live.price != null && row.plan.view.shares > 0) ? (
+        <Fold title="价格模拟" open={false}>
+          <PriceSim rows={rows} cash={cash} anchor={params.anchor_multiple} />
+        </Fold>
       ) : null}
-      <p className="hint">{refreshText(refreshMs, source, refreshedAt)}点进某一只，才看每一笔成交。</p>
+    </section>
+  );
+}
+
+type Shock = { mode: "abs" | "pct" | "px"; text: string };
+
+function parsedShock(text: string) {
+  const raw = text.trim().replace(/%$/, "");
+  if (raw === "" || raw === "-" || raw === "." || raw === "-.") return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function shockInput(value: number) {
+  return String(Math.round(value * 10000) / 10000);
+}
+
+function readShock(price: number | null, shock: Shock | undefined): { delta: number; next: number } | { error: string } | null {
+  if (!shock || shock.text.trim() === "") return null;
+  if (price == null || price <= 0) return { error: "没有现价" };
+  const amount = parsedShock(shock.text);
+  if (amount == null) return /^-?\d*\.?\d*%?$/.test(shock.text.trim()) ? null : { error: "请填数字" };
+  const next = shock.mode === "px" ? amount : price + (shock.mode === "abs" ? amount : price * amount / 100);
+  if (next <= 0) return { error: "模拟价不能小于或等于 0" };
+  return { delta: next - price, next };
+}
+
+function shownAbs(price: number | null, shock: Shock | undefined) {
+  if (!shock) return "";
+  if (shock.mode === "abs") return shock.text;
+  const hit = readShock(price, shock);
+  if (!hit || "error" in hit) return "";
+  return shockInput(hit.delta);
+}
+
+function shownPct(price: number | null, shock: Shock | undefined) {
+  if (!shock) return "";
+  if (shock.mode === "pct") return shock.text;
+  const hit = readShock(price, shock);
+  if (!hit || "error" in hit || price == null || price <= 0) return "";
+  return shockInput(hit.delta / price * 100);
+}
+
+function shownPx(price: number | null, shock: Shock | undefined) {
+  if (!shock) return "";
+  if (shock.mode === "px") return shock.text;
+  const hit = readShock(price, shock);
+  if (!hit || "error" in hit) return "";
+  return shockInput(hit.next);
+}
+
+function PriceSim({ rows, cash, anchor }: { rows: Row[]; cash: number; anchor: number }) {
+  const [shocks, setShocks] = useState<Record<string, Shock>>({});
+  const open = rows.filter((row) => row.plan.view.shares > 0);
+  function write(code: string, mode: Shock["mode"], text: string) {
+    setShocks((prev) => {
+      const next = { ...prev };
+      if (text.trim() === "") delete next[code];
+      else next[code] = { mode, text };
+      return next;
+    });
+  }
+  const simulated = open.map((row) => {
+    const hit = readShock(row.live.price, shocks[row.plan.code]);
+    if (!hit || "error" in hit) return row;
+    return { ...row, live: liveOf(row.plan, hit.next, anchor) };
+  });
+  const active = open.some((row) => shocks[row.plan.code]);
+  const before = bookTotals(open, cash);
+  const after = bookTotals(simulated, cash);
+  return (
+    <div className="preview">
+      <p className="hint">按现价假设涨跌，可以同时填多只。涨跌额、涨跌幅、模拟价填一个，另外两个跟着变。不写入账本，上面的资金盘仍是现状。</p>
+      {active ? (
+        <Compare title="总仓位" after="模拟后" lines={[
+          ["现金", money(before.cash), money(after.cash), deltaOf(before.cash, after.cash, "money")],
+          ["持仓市值", money(before.value), money(after.value), deltaOf(before.value, after.value, "money")],
+          ["总资产", money(before.assets), money(after.assets), deltaOf(before.assets, after.assets, "money")],
+          ["仓位", pct(before.weight), pct(after.weight), deltaOf(before.weight, after.weight, "pct")],
+          ["浮动盈亏", money(before.pnl), money(after.pnl), deltaOf(before.pnl, after.pnl, "money"), tone(after.pnl - before.pnl)],
+          ["盈亏比例", pct(before.pnlPct), pct(after.pnlPct), deltaOf(before.pnlPct, after.pnlPct, "pct"), tone(after.pnlPct == null || before.pnlPct == null ? null : after.pnlPct - before.pnlPct)],
+        ]} />
+      ) : null}
       <div className="table-wrap">
-        <table className="board">
+        <table className="shock-table">
+          <colgroup>
+            <col className="stock" />
+            <col className="px" />
+            <col className="px" />
+            <col className="pct" />
+            <col className="money" />
+            <col className="entry" />
+            <col className="entry" />
+            <col className="entry" />
+            <col className="money" />
+            <col className="money" />
+            <col className="act" />
+          </colgroup>
           <thead>
             <tr>
               <th>股票</th>
-              <SortHead label="股数" k="shares" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="成本" k="cost" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="现价" k="price" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="盈亏比例" k="swing" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="持有市值" k="value" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-              <SortHead label="回撤" k="drawdown" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+              <th className="num">成本</th>
+              <th className="num">现价</th>
+              <th className="num">目前涨跌幅</th>
+              <th className="num">目前盈亏</th>
+              <th className="num">涨跌额</th>
+              <th className="num">涨跌幅 %</th>
+              <th className="num">模拟价</th>
+              <th className="num">模拟盈亏</th>
+              <th className="num">盈亏变化</th>
+              <th></th>
             </tr>
           </thead>
           <tbody>
-            {sorted.map(({ plan, live: stats }) => (
-              <tr key={plan.id} onClick={() => onOpen(plan.id)}>
-                <td>{plan.name}<div className="hint">{plan.code} · {plan.asset_label}</div></td>
-                <td className="num">{shares(plan.view.shares)}</td>
-                <td className="num">{px(plan.view.c)}</td>
-                <td className="num">{px(stats.price)}</td>
-                <td className={`num ${tone(stats.swing)}`}>{pct(stats.swing)}</td>
-                <td className={`num ${tone(stats.pnl)}`}>{money(stats.pnl)}</td>
-                <td className="num">{money(stats.value)}</td>
-                <td className={`num ${tone(stats.drawdown)}`}>{pct(stats.drawdown)}</td>
-              </tr>
-            ))}
+            {open.map((row) => {
+              const price = row.live.price;
+              const shock = shocks[row.plan.code];
+              const hit = readShock(price, shock);
+              const valid = hit && !("error" in hit) ? hit : null;
+              const nextRow = simulated.find((item) => item.plan.code === row.plan.code);
+              return (
+                <tr key={row.plan.code}>
+                  <td>{row.plan.name || row.plan.code}<div className="hint">{row.plan.code}</div></td>
+                  <td className="num">{px(row.plan.view.c)}</td>
+                  <td className="num">{px(price)}</td>
+                  <td className={`num ${tone(row.live.swing)}`}>{pct(row.live.swing)}</td>
+                  <td className={`num ${tone(row.live.pnl)}`}>{money(row.live.pnl)}</td>
+                  <td className="num entry">
+                    <input className="shock" aria-label={`${row.plan.code}涨跌额`} disabled={price == null} value={shownAbs(price, shock)} onChange={(event) => write(row.plan.code, "abs", event.target.value)} />
+                  </td>
+                  <td className="num entry">
+                    <input className="shock" aria-label={`${row.plan.code}涨跌幅`} disabled={price == null} value={shownPct(price, shock)} onChange={(event) => write(row.plan.code, "pct", event.target.value)} />
+                  </td>
+                  <td className="num entry">
+                    <input className="shock" aria-label={`${row.plan.code}模拟价`} disabled={price == null} value={shownPx(price, shock)} onChange={(event) => write(row.plan.code, "px", event.target.value)} />
+                    {hit && "error" in hit ? <div className="hint">{hit.error}</div> : null}
+                  </td>
+                  <td className={`num ${tone(valid ? nextRow?.live.pnl : null)}`}>{valid ? money(nextRow?.live.pnl) : "—"}</td>
+                  <td className={`num ${tone(valid && row.live.pnl != null && nextRow?.live.pnl != null ? nextRow.live.pnl - row.live.pnl : null)}`}>{valid ? deltaOf(row.live.pnl, nextRow?.live.pnl, "money") : "—"}</td>
+                  <td>{shock ? <button className="btn secondary" type="button" onClick={() => write(row.plan.code, "abs", "")}>清除</button> : null}</td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
-      {rows.length === 0 ? <p className="hint">还没有持仓。</p> : null}
-    </section>
+      {active ? <button className="btn secondary" type="button" onClick={() => setShocks({})}>清空模拟</button> : null}
+    </div>
   );
 }
 
@@ -386,23 +646,181 @@ function rate(pnl: number, cost: number) {
   return cost > 0 ? pnl / cost : null;
 }
 
-function compareRow(a: Row, b: Row, key: SortKey, dir: "desc" | "asc") {
-  const left = sortValue(a, key);
-  const right = sortValue(b, key);
+function compareRow(a: Row, b: Row, key: SortKey, dir: "desc" | "asc", bookValue: number, assets: number) {
+  const left = sortValue(a, key, bookValue, assets);
+  const right = sortValue(b, key, bookValue, assets);
   if (left == null && right == null) return 0;
   if (left == null) return 1;
   if (right == null) return -1;
   return dir === "desc" ? right - left : left - right;
 }
 
-function sortValue(row: Row, key: SortKey) {
+function sortValue(row: Row, key: SortKey, bookValue = 0, assets = 0) {
   if (key === "shares") return row.plan.view.shares;
   if (key === "cost") return row.plan.view.c;
   if (key === "price") return row.live.price;
+  if (key === "bookWeight") return bookValue > 0 && row.live.value != null ? row.live.value / bookValue : null;
+  if (key === "assetWeight") return assets > 0 && row.live.value != null ? row.live.value / assets : null;
   return row.live[key];
 }
 
-function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh }: {
+function Fold({ title, open = true, children }: { title: string; open?: boolean; children: ReactNode }) {
+  const [shown, setShown] = useState(open);
+  return (
+    <div className="fold">
+      <button type="button" className="fold-btn" aria-expanded={shown} onClick={() => setShown((value) => !value)}>
+        <span className={`fold-mark${shown ? " open" : ""}`} aria-hidden="true" />
+        <span className="fold-title">{title}</span>
+      </button>
+      {shown ? children : null}
+    </div>
+  );
+}
+
+function positionCode(value: string) {
+  const text = value.trim().toUpperCase();
+  const digits = text.match(/\d{6}/);
+  if (digits && (text === digits[0] || /^(SH|SZ|BJ)\d{6}$/.test(text) || /^\d{6}\.(SH|SZ|BJ)$/.test(text))) return digits[0];
+  return text;
+}
+
+function sameCode(left: string, right: string) {
+  return positionCode(left) === positionCode(right);
+}
+
+type StockSnap = { shares: number; cost: number | null; live: Live };
+type BookTotals = { cash: number; value: number; assets: number; weight: number | null; pnl: number; pnlPct: number | null; count: number };
+
+function bookTotals(rows: Row[], cash: number): BookTotals {
+  const value = rows.reduce((sum, item) => sum + (item.live.value || 0), 0);
+  const pnl = rows.reduce((sum, item) => sum + (item.live.pnl || 0), 0);
+  const assets = cash + value;
+  return { cash, value, assets, weight: assets > 0 ? value / assets : null, pnl, pnlPct: rate(pnl, costOf(rows)), count: rows.length };
+}
+
+function previewMove(
+  rows: Row[],
+  cash: number,
+  input: { code: string; side: "buy" | "sell"; price: number; qty: number },
+  quotes: Record<string, number>,
+  anchor: number,
+  current: Plan | null = null,
+): { error: string } | { beforeStock: StockSnap; afterStock: StockSnap; beforeBook: BookTotals; afterBook: BookTotals } {
+  const code = positionCode(input.code);
+  if (!code) return { error: "先填股票代码" };
+  const listed = rows.find((row) => sameCode(row.plan.code, code)) || null;
+  const base = current && sameCode(current.code, code) ? current : listed?.plan || null;
+  if (input.side === "sell" && (!base || input.qty > base.view.shares + 0.001)) return { error: "不能卖出超过持仓的数量" };
+  const held = base?.view.shares ?? 0;
+  const original = base && base.view.original_shares > 0 ? base.view.original_shares : held;
+  const cost = base?.view.c ?? null;
+  const heldAfter = input.side === "buy" ? held + input.qty : Math.max(0, held - input.qty);
+  const costAfter = input.side === "buy"
+    ? (original + input.qty > 0 ? ((cost ?? 0) * original + input.price * input.qty) / (original + input.qty) : input.price)
+    : cost;
+  const quote = quotes[code] ?? quotes[input.code.trim()];
+  const mark = base ? (quote ?? listed?.live.price ?? base.view.last_price ?? undefined) : (quote ?? input.price);
+  const beforeLive = listed?.live || (base ? liveOf(base, mark, anchor) : { price: null, value: null, pnl: null, swing: null, drawdown: null });
+  const beforeStock = { shares: held, cost: held > 0 ? cost : null, live: held > 0 ? beforeLive : { price: beforeLive.price, value: 0, pnl: 0, swing: null, drawdown: null } };
+  const afterPlan = {
+    ...(base || { code, view: { h: null, r: null, last_price: null, c: null, shares: 0 } }),
+    view: { ...(base?.view || { h: null, r: null, last_price: null, c: null, shares: 0 }), shares: heldAfter, c: costAfter },
+  } as Plan;
+  const afterLive = heldAfter <= 0
+    ? { price: mark ?? null, value: 0, pnl: 0, swing: null, drawdown: null }
+    : liveOf(afterPlan, mark, anchor);
+  const replaced = rows.flatMap((row) => {
+    if (!sameCode(row.plan.code, code)) return [row];
+    if (heldAfter <= 0) return [];
+    const next = { ...row.plan, view: { ...row.plan.view, shares: heldAfter, c: costAfter } };
+    return [{ ...row, plan: next, live: liveOf(next, mark, anchor) }];
+  });
+  const withNew = listed || heldAfter <= 0 ? replaced : [...replaced, { plan: afterPlan, live: afterLive }];
+  const amount = Math.round(input.price * input.qty * 100) / 100;
+  const cashAfter = input.side === "buy" ? cash - amount : cash + amount;
+  return {
+    beforeStock,
+    afterStock: { shares: heldAfter, cost: heldAfter <= 0 ? cost : costAfter, live: afterLive },
+    beforeBook: bookTotals(rows, cash),
+    afterBook: bookTotals(withNew, cashAfter),
+  };
+}
+
+function deltaOf(before: number | null | undefined, after: number | null | undefined, kind: "money" | "px" | "pct" | "shares") {
+  if (before == null || after == null || Number.isNaN(before) || Number.isNaN(after)) return "—";
+  const delta = after - before;
+  if (kind === "shares" ? delta === 0 : Math.abs(delta) < (kind === "pct" ? 0.0000001 : 0.005)) return "0";
+  const sign = delta > 0 ? "+" : "";
+  if (kind === "money") return sign + money(delta);
+  if (kind === "px") return sign + px(delta);
+  if (kind === "pct") return sign + pct(delta);
+  return sign + shares(delta);
+}
+
+function PreviewPanel({ preview, side, price, qty, name }: {
+  preview: ReturnType<typeof previewMove> | null;
+  side: string;
+  price: number;
+  qty: number;
+  name: string;
+}) {
+  if (!preview) return <p className="hint">填好价格和数量后，这里对比现状和成交后。还不会写入账本。</p>;
+  if ("error" in preview) return <p className="hint">{preview.error}</p>;
+  const stock = preview.beforeStock;
+  const next = preview.afterStock;
+  const book = preview.beforeBook;
+  const after = preview.afterBook;
+  return (
+    <div className="preview">
+      <h3>模拟预览</h3>
+      <p className="hint">{side} {name || "这只股票"} {shares(qty)} 股 @ {px(price)}，金额 {money(price * qty)}。上面的总仓位仍是现状。</p>
+      <div className="preview-grid">
+        <Compare title="这只股票" lines={[
+          ["股数", shares(stock.shares), shares(next.shares), deltaOf(stock.shares, next.shares, "shares")],
+          ["成本", px(stock.cost), px(next.cost), deltaOf(stock.cost, next.cost, "px")],
+          ["现价", px(stock.live.price), px(next.live.price), deltaOf(stock.live.price, next.live.price, "px")],
+          ["市值", money(stock.live.value), money(next.live.value), deltaOf(stock.live.value, next.live.value, "money"), tone(next.live.value == null || stock.live.value == null ? null : next.live.value - stock.live.value)],
+          ["盈亏", money(stock.live.pnl), money(next.live.pnl), deltaOf(stock.live.pnl, next.live.pnl, "money"), tone(next.live.pnl == null || stock.live.pnl == null ? null : next.live.pnl - (stock.live.pnl || 0))],
+          ["涨跌幅", pct(stock.live.swing), pct(next.live.swing), deltaOf(stock.live.swing, next.live.swing, "pct"), tone(next.live.swing)],
+        ]} />
+        <Compare title="总仓位" lines={[
+          ["现金", money(book.cash), money(after.cash), deltaOf(book.cash, after.cash, "money")],
+          ["持仓市值", money(book.value), money(after.value), deltaOf(book.value, after.value, "money")],
+          ["总资产", money(book.assets), money(after.assets), deltaOf(book.assets, after.assets, "money")],
+          ["仓位", pct(book.weight), pct(after.weight), deltaOf(book.weight, after.weight, "pct")],
+          ["浮动盈亏", money(book.pnl), money(after.pnl), deltaOf(book.pnl, after.pnl, "money"), tone(after.pnl - book.pnl)],
+          ["盈亏比例", pct(book.pnlPct), pct(after.pnlPct), deltaOf(book.pnlPct, after.pnlPct, "pct"), tone(after.pnlPct)],
+          ["持仓只数", String(book.count), String(after.count), deltaOf(book.count, after.count, "shares")],
+        ]} />
+      </div>
+    </div>
+  );
+}
+
+function Compare({ title, after, lines }: { title: string; after?: string; lines: [string, string, string, string, string?][] }) {
+  return (
+    <div>
+      <div className="hint">{title}</div>
+      <div className="table-wrap">
+        <table className="compare">
+          <thead><tr><th></th><th className="num">现状</th><th className="num">{after || "成交后"}</th><th className="num">变化</th></tr></thead>
+          <tbody>
+            {lines.map(([label, before, after, delta, color]) => (
+              <tr key={label}>
+                <td>{label}</td>
+                <td className="num">{before}</td>
+                <td className="num">{after}</td>
+                <td className={`num ${color || ""}`}>{delta}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, cash, quotes, anchorMultiple, onDraftCode }: {
   gate: Gate;
   plan: Plan | null;
   owner: string;
@@ -412,6 +830,11 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   refreshedAt: string;
   source: string;
   onRefresh: (next: number) => void;
+  rows: Row[];
+  cash: number;
+  quotes: Record<string, number>;
+  anchorMultiple: number;
+  onDraftCode: (code: string) => void;
 }) {
   const [code, setCode] = useState(plan?.code || gate.draft?.code || "");
   const [asset, setAsset] = useState(plan?.asset_type || "large_cap");
@@ -432,6 +855,16 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   useEffect(() => {
     if (gate.draft && !plan) gate.setDraft(null);
   }, [gate.draft]);
+
+  useEffect(() => {
+    onDraftCode(plan?.code || code);
+  }, [plan?.code, code]);
+
+  const tradePrice = Number(price);
+  const tradeQty = Number(qty);
+  const preview = tradePrice > 0 && tradeQty > 0
+    ? previewMove(rows, cash, { code: plan?.code || code, side: side === "sell" ? "sell" : "buy", price: tradePrice, qty: tradeQty }, quotes, anchorMultiple, plan)
+    : null;
 
   async function send(action: "trade" | "price" | "type", extra: { price?: number; shares?: number; asset_type?: string } = {}) {
     setSaving(true);
@@ -518,16 +951,14 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
             <div><div className="hint">持仓数量</div><div className="stat">{shares(view.shares)}</div></div>
             <div><div className="hint">建仓成本</div><div className="stat">{px(view.c)}</div></div>
             <div><div className="hint">现价</div><div className="stat">{px(stats.price)}</div></div>
-            <div><div className="hint">相对成本</div><div className={`stat ${tone(stats.swing)}`}>{pct(stats.swing)}</div></div>
-            <div><div className="hint">回撤</div><div className={`stat ${tone(stats.drawdown)}`}>{pct(stats.drawdown)}</div></div>
+            <div><div className="hint">涨跌幅</div><div className={`stat ${tone(stats.swing)}`}>{pct(stats.swing)}</div></div>
             <div><div className="hint">盈亏</div><div className={`stat ${tone(stats.pnl)}`}>{money(stats.pnl)}</div></div>
             <div><div className="hint">市值</div><div className="stat">{money(stats.value)}</div></div>
           </div>
           <p className="hint">
             {plan && /^\d{6}$/.test(plan.code) ? refreshText(refreshMs, source, refreshedAt) : "这只没有行情代码，现价用上次记下的价格。"}
             {plan && /^\d{6}$/.test(plan.code) && quotePrice == null && view.last_price != null ? "这轮还没取到，暂时用上次记下的价格。" : ""}
-            容受波动：成本下跌到 {px(pause)} 仍可持有，到 {px(cancel)} 视为超出。
-            回撤从{view.h != null && stats.price != null && stats.price >= (view.h || 0) && view.c != null && stats.price >= view.c * params.anchor_multiple ? "最高价" : view.r === view.h ? "最高价" : "成本"}算。
+            容受波动：成本下跌到 {px(pause)} 仍可持有，到 {px(cancel)} 视为超出。涨跌幅是现价相对买入成本。
           </p>
         </section>
       ) : null}
@@ -561,6 +992,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           <label>价格<input value={price} onChange={(event) => setPrice(event.target.value)} /></label>
           <label>数量<input value={qty} onChange={(event) => setQty(event.target.value)} /></label>
         </div>
+        <PreviewPanel preview={preview} side={side === "sell" ? "卖出" : "买入"} price={tradePrice} qty={tradeQty} name={name || plan?.code || code} />
         <div className="row">
           <button className="btn secondary" type="button" onClick={async () => {
             if (!code.trim()) return;
@@ -575,7 +1007,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           <button className="btn" disabled={saving || !ready || !price || !qty} onClick={() => send("trade", { price: Number(price), shares: Number(qty) })}>记录成交</button>
           {plan ? <button className="btn secondary" disabled={saving || !price} onClick={() => send("price", { price: Number(price) })}>只更新现价</button> : null}
         </div>
-        <p className="hint">名称由代码向行情匹配，代码是唯一键。成本按买入金额加权。记录可以修改或撤回。</p>
+        <p className="hint">名称由代码向行情匹配，代码是唯一键。成本按买入金额加权，卖出不改变成本。分红和送转按前复权调整除权日之前的成交，现价仍用行情。填好价格和数量后先看模拟，再记录成交。</p>
       </section>
 
       {plan ? (
@@ -621,7 +1053,205 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           {plan.fills.length === 0 ? <p className="hint">还没有成交。</p> : null}
         </section>
       ) : null}
+
+      {plan && view ? (
+        <DividendCard gate={gate} plan={plan} owner={owner} reload={reload} />
+      ) : null}
     </div>
+  );
+}
+
+function round4(value: number) {
+  return Math.round(value * 10000) / 10000;
+}
+
+function plainNumber(value: number) {
+  const text = String(round4(value));
+  return text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text;
+}
+
+function schemeText(cashPer: number, bonusPer: number) {
+  const parts = ["10"];
+  if (cashPer > 0) parts.push(`派${plainNumber(cashPer * 10)}`);
+  if (bonusPer > 0) parts.push(`送转${plainNumber(bonusPer * 10)}`);
+  return parts.join("");
+}
+
+function projectedBook(fills: Fill[], actions: CorpAction[], asOf: string) {
+  let original = 0;
+  let costNum = 0;
+  let sold = 0;
+  for (const fill of fills) {
+    if (fill.trade_date > asOf) continue;
+    let priceFactor = 1;
+    let shareFactor = 1;
+    for (const action of actions) {
+      if (action.action_date <= asOf && action.action_date > fill.trade_date) {
+        priceFactor *= action.price_factor;
+        shareFactor *= action.share_factor;
+      }
+    }
+    const qty = fill.shares * shareFactor;
+    if (fill.side === "buy") {
+      original += qty;
+      costNum += fill.price * priceFactor * qty;
+    } else {
+      sold += qty;
+    }
+  }
+  return {
+    shares: original - sold,
+    cost: original > 0 ? costNum / original : null,
+  };
+}
+
+function DividendCard({ gate, plan, owner, reload }: {
+  gate: Gate;
+  plan: Plan;
+  owner: string;
+  reload: (day?: string) => Promise<void>;
+}) {
+  const actions = plan.actions || [];
+  const [editing, setEditing] = useState<CorpAction | null>(null);
+  const [day, setDay] = useState(gate.asOf);
+  const [prevClose, setPrevClose] = useState("");
+  const [cashTen, setCashTen] = useState("");
+  const [bonusTen, setBonusTen] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  function fill(action: CorpAction | null) {
+    setEditing(action);
+    setDay(action?.action_date || gate.asOf);
+    setPrevClose(action?.prev_close != null ? String(action.prev_close) : "");
+    setCashTen(action && action.cash_per_share > 0 ? plainNumber(action.cash_per_share * 10) : "");
+    setBonusTen(action && action.bonus_per_share > 0 ? plainNumber(action.bonus_per_share * 10) : "");
+  }
+
+  const prev = Number(prevClose);
+  const cash = cashTen.trim() === "" ? 0 : Number(cashTen);
+  const bonus = bonusTen.trim() === "" ? 0 : Number(bonusTen);
+  const cashPer = Number.isFinite(cash) ? round4(cash / 10) : NaN;
+  const bonusPer = Number.isFinite(bonus) ? round4(bonus / 10) : NaN;
+  let previewError = "";
+  if (prevClose.trim() !== "" || cashTen.trim() !== "" || bonusTen.trim() !== "") {
+    if (!Number.isFinite(prev) || prev <= 0) previewError = "除权前收盘要大于 0";
+    else if (!Number.isFinite(cash) || !Number.isFinite(bonus) || cash < 0 || bonus < 0) previewError = "派息和送转要填数字";
+    else if (cashPer <= 0 && bonusPer <= 0) previewError = "要填写每10股派息或每10股送转";
+    else if (cashPer >= prev) previewError = "每股派息不能大于或等于除权前收盘";
+  }
+  const draft: CorpAction | null = !previewError && prev > 0 && (cashPer > 0 || bonusPer > 0) ? {
+    id: -1,
+    action_date: day,
+    kind: cashPer > 0 ? "dividend" : "bonus",
+    prev_close: prev,
+    cash_per_share: cashPer,
+    bonus_per_share: bonusPer,
+    price_factor: (prev - cashPer) / prev / (1 + bonusPer),
+    share_factor: 1 + bonusPer,
+    cash_amount: 0,
+    entitled_shares: 0,
+    note: schemeText(cashPer, bonusPer),
+  } : null;
+  const kept = actions.filter((action) => action.id !== editing?.id);
+  const before = draft ? projectedBook(plan.fills, kept, day) : null;
+  const after = draft ? projectedBook(plan.fills, [...kept, draft], day) : null;
+  const entitled = before?.shares ?? 0;
+  const arrived = draft ? entitled * draft.cash_per_share : 0;
+  if (draft && entitled <= 0.0001) previewError = "除权日之前没有持仓";
+
+  async function save() {
+    if (!draft || previewError) {
+      gate.report(new Error(previewError || "先填除权日、除权前收盘，以及派息或送转"));
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        action_date: day,
+        prev_close: prev,
+        cash_per_ten: cash,
+        bonus_per_ten: bonus,
+        owner_id: owner,
+      };
+      const path = editing ? `/api/positions/actions/${editing.id}` : `/api/positions/${plan.id}/actions`;
+      await api(path, { method: editing ? "PATCH" : "POST", body: JSON.stringify(payload) });
+      gate.report("");
+      fill(null);
+      await reload(day);
+    } catch (error) {
+      gate.report(error);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function withdraw(action: CorpAction) {
+    if (!window.confirm(`撤回 ${action.action_date} 的${action.note || "分红送转"}？`)) return;
+    setSaving(true);
+    try {
+      const query = owner ? `?owner_id=${encodeURIComponent(owner)}` : "";
+      await api(`/api/positions/actions/${action.id}/withdraw${query}`, { method: "POST" });
+      if (editing?.id === action.id) fill(null);
+      gate.report("");
+      await reload();
+    } catch (error) {
+      gate.report(error);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="card stack">
+      <h2>分红送转</h2>
+      <p className="hint">按公告填写每10股派息和送转，另一个可以留空。除权日之前的成交改成前复权，除权之后的成交和现价不动。现金分红记入现金，不算出资。</p>
+      <div className="grid">
+        <label>除权日<input type="date" value={day} onChange={(event) => setDay(event.target.value)} /></label>
+        <label>除权前收盘<input value={prevClose} inputMode="decimal" onChange={(event) => setPrevClose(event.target.value)} /></label>
+        <label>每10股派息<input value={cashTen} inputMode="decimal" placeholder="元，没有就空着" onChange={(event) => setCashTen(event.target.value)} /></label>
+        <label>每10股送转<input value={bonusTen} inputMode="decimal" placeholder="股，没有就空着" onChange={(event) => setBonusTen(event.target.value)} /></label>
+      </div>
+      {previewError ? <p className="hint">{previewError}</p> : draft && before && after ? (
+        <div className="preview">
+          <p className="hint">{draft.note}，除权前收盘 {px(prev)}，除权参考价 {px((prev - cashPer) / (1 + bonusPer))}。登记持股 {shares(entitled)}，这笔到账 {money(arrived)}。还不会写入账本。</p>
+          <Compare title="这只股票" after="除权后" lines={[
+            ["股数", shares(before.shares), shares(after.shares), deltaOf(before.shares, after.shares, "shares")],
+            ["成本", px(before.cost), px(after.cost), deltaOf(before.cost, after.cost, "px")],
+            ["这笔到账", money(0), money(arrived), deltaOf(0, arrived, "money")],
+          ]} />
+        </div>
+      ) : <p className="hint">填好除权前收盘和派息或送转后，这里对比除权前后。还不会写入账本。</p>}
+      <div className="row">
+        <button className="btn" type="button" disabled={saving} onClick={save}>{saving ? "保存中…" : editing ? "保存修改" : "记入分红送转"}</button>
+        {editing ? <button className="btn secondary" type="button" onClick={() => fill(null)}>取消</button> : null}
+      </div>
+      {actions.length > 0 ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>除权日</th><th>方案</th><th className="num">除权前收盘</th><th className="num">登记股数</th><th className="num">到账现金</th><th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {actions.map((action) => (
+                <tr key={action.id}>
+                  <td>{action.action_date}</td>
+                  <td>{action.note || schemeText(action.cash_per_share, action.bonus_per_share)}</td>
+                  <td className="num">{px(action.prev_close)}</td>
+                  <td className="num">{shares(action.entitled_shares)}</td>
+                  <td className="num">{money(action.cash_amount)}</td>
+                  <td>
+                    <button className="btn secondary" type="button" onClick={() => fill(action)}>修改</button>
+                    <button className="btn secondary" type="button" disabled={saving} onClick={() => withdraw(action)}>撤回</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -684,6 +1314,116 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const pnl = price != null && cost != null ? (price - cost) * held : null;
   const swing = price != null && cost ? price / cost - 1 : null;
   return { price, value, pnl, swing, drawdown };
+}
+
+function codeKey(code: string) {
+  let value = 0;
+  for (let index = 0; index < code.length; index += 1) value = Math.imul(value, 33) + code.charCodeAt(index);
+  return -Math.abs(value || 1);
+}
+
+function sumKnown(values: (number | null)[]) {
+  if (values.every((value) => value == null)) return null;
+  return values.reduce((sum: number, value) => sum + (value || 0), 0);
+}
+
+function weightedDrawdown(holders: Holder[]) {
+  let weight = 0;
+  let sum = 0;
+  holders.forEach((holder) => {
+    if (holder.live.drawdown == null || holder.live.value == null || holder.live.value <= 0) return;
+    weight += holder.live.value;
+    sum += holder.live.drawdown * holder.live.value;
+  });
+  return weight > 0 ? sum / weight : null;
+}
+
+function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
+  const cash = entries.reduce((sum, item) => sum + (item.snap.account.cash || 0), 0);
+  const caps = [...new Set(entries.map((item) => item.snap.account.regime_cap))];
+  const regimeCap = caps.length === 1 ? caps[0] : null;
+  const byCode = new Map<string, Holder[]>();
+  const parts: Row[] = [];
+  entries.forEach((entry) => {
+    entry.snap.plans.forEach((plan) => {
+      if (plan.view.shares <= 0) return;
+      const stats = liveOf(plan, quotes[plan.code], entry.snap.rule.params.anchor_multiple);
+      parts.push({ plan, live: stats });
+      const holder: Holder = { username: entry.person.username, ownerId: entry.person.id, planId: plan.id, plan, live: stats };
+      byCode.set(plan.code, [...(byCode.get(plan.code) || []), holder]);
+    });
+  });
+  const rows = [...byCode.entries()].map(([code, holders]) => {
+    const lead = holders.reduce((best, holder) => holder.plan.view.shares > best.plan.view.shares ? holder : best);
+    const known = holders.filter((holder) => holder.plan.view.c != null);
+    const costShares = known.reduce((sum, holder) => sum + holder.plan.view.shares, 0);
+    const costAmt = known.reduce((sum, holder) => sum + (holder.plan.view.c || 0) * holder.plan.view.shares, 0);
+    const sharesHeld = holders.reduce((sum, holder) => sum + holder.plan.view.shares, 0);
+    const cost = costShares > 0 ? costAmt / costShares : null;
+    const price = quotes[code] ?? holders.find((holder) => holder.live.price != null)?.live.price ?? null;
+    const pnl = sumKnown(holders.map((holder) => holder.live.pnl));
+    return {
+      holders,
+      plan: {
+        ...lead.plan,
+        id: codeKey(code),
+        name: holders.find((holder) => holder.plan.name)?.plan.name || lead.plan.name,
+        high_vol: holders.some((holder) => holder.plan.high_vol),
+        fills: [],
+        view: { ...lead.plan.view, shares: sharesHeld, c: cost, original_shares: sharesHeld },
+      },
+      live: {
+        price,
+        value: sumKnown(holders.map((holder) => holder.live.value)),
+        pnl,
+        swing: pnl == null ? null : rate(pnl, costAmt),
+        drawdown: weightedDrawdown(holders),
+      },
+    };
+  });
+  return { rows, parts, cash, regimeCap };
+}
+
+function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: number) => void }) {
+  const holders = [...(row.holders || [])].sort((a, b) => (b.live.value || 0) - (a.live.value || 0));
+  return (
+    <section className="card">
+      <div className="top">
+        <h2>{row.plan.name || row.plan.code}</h2>
+      </div>
+      <p className="hint">{row.plan.code} 在各人账上的持仓。打开某人的账本，才能改他的成交。</p>
+      <div className="table-wrap">
+        <table className="board">
+          <thead>
+            <tr>
+              <th>账本</th>
+              <th className="num">股数</th>
+              <th className="num">成本</th>
+              <th className="num">现价</th>
+              <th className="num">涨跌幅</th>
+              <th className="num">盈亏</th>
+              <th className="num">市值</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {holders.map((holder) => (
+              <tr key={holder.ownerId}>
+                <td>{holder.username}<div className="hint">{holder.plan.asset_label}</div></td>
+                <td className="num">{shares(holder.plan.view.shares)}</td>
+                <td className="num">{px(holder.plan.view.c)}</td>
+                <td className="num">{px(holder.live.price)}</td>
+                <td className={`num ${tone(holder.live.swing)}`}>{pct(holder.live.swing)}</td>
+                <td className={`num ${tone(holder.live.pnl)}`}>{money(holder.live.pnl)}</td>
+                <td className="num">{money(holder.live.value)}</td>
+                <td><button className="btn secondary" type="button" onClick={() => onOpen(holder.ownerId, holder.planId)}>打开</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
 }
 
 function RefreshControl({ refreshMs, onRefresh }: { refreshMs: number; onRefresh: (next: number) => void }) {

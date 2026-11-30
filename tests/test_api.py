@@ -353,6 +353,80 @@ def test_capital_flows_move_cash_without_typing_assets(client):
     assert denied.status_code == 403
 
 
+def test_dividend_and_bonus_adjust_cost_without_changing_opening_cash(client):
+    put_account(client, cash=1_000_000, nav=1_000_000)
+    bought = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 10,
+        "shares": 100,
+    })
+    assert bought.status_code == 200, bought.text
+    plan_id = client.get("/api/snapshot", params={"as_of": "2026-11-25"}).json()["plans"][0]["id"]
+    booked = client.post(f"/api/positions/{plan_id}/actions", json={
+        "action_date": "2026-11-25",
+        "prev_close": 10,
+        "cash_per_ten": 5,
+        "bonus_per_ten": 10,
+    })
+    assert booked.status_code == 200, booked.text
+    after = client.get("/api/snapshot", params={"as_of": "2026-11-25"}).json()["plans"][0]
+    assert after["view"]["shares"] == pytest.approx(200)
+    assert after["view"]["c"] == pytest.approx(4.75)
+    action = after["actions"][0]
+    assert action["note"] == "10派5送转10"
+    assert action["cash_amount"] == 50
+    assert action["entitled_shares"] == 100
+    book = client.get("/api/capital").json()
+    assert book["cash"] == 999_050
+    assert book["dividend"] == 50
+    assert book["trade_cash"] == -1000
+    assert book["opening"] == 1_000_000
+    prior = client.get("/api/snapshot", params={"as_of": "2026-11-24"}).json()["plans"][0]["view"]
+    assert prior["shares"] == pytest.approx(100)
+    assert prior["c"] == pytest.approx(10)
+    logged = [(item["action"], item["subject"]) for item in client.get("/api/activity").json()["items"]]
+    assert ("记入", "分红送转") in logged
+    edited = client.patch(f"/api/positions/actions/{action['id']}", json={
+        "action_date": "2026-11-25",
+        "prev_close": 10,
+        "cash_per_ten": 5,
+        "bonus_per_ten": 0,
+    })
+    assert edited.status_code == 200, edited.text
+    cash_only = client.get("/api/snapshot", params={"as_of": "2026-11-25"}).json()["plans"][0]["view"]
+    assert cash_only["shares"] == pytest.approx(100)
+    assert cash_only["c"] == pytest.approx(9.5)
+    blocked = client.post(f"/api/positions/{plan_id}/actions", json={
+        "action_date": "2026-11-24",
+        "prev_close": 10,
+        "cash_per_ten": 1,
+    })
+    assert blocked.status_code == 400
+    assert "更晚" in blocked.json()["detail"]
+    withdrawn = client.post(f"/api/positions/actions/{action['id']}/withdraw")
+    assert withdrawn.status_code == 200, withdrawn.text
+    restored = client.get("/api/snapshot", params={"as_of": "2026-11-25"}).json()["plans"][0]
+    assert restored["actions"] == []
+    assert restored["view"]["c"] == pytest.approx(10)
+    assert restored["view"]["shares"] == pytest.approx(100)
+    finished = client.get("/api/capital").json()
+    assert finished["cash"] == 999_000
+    assert finished["dividend"] == 0
+    assert finished["opening"] == 1_000_000
+    same_day = client.post(f"/api/positions/{plan_id}/actions", json={
+        "action_date": "2026-11-24",
+        "prev_close": 10,
+        "cash_per_ten": 1,
+    })
+    assert same_day.status_code == 400
+    assert "没有持仓" in same_day.json()["detail"]
+
+
 def test_rule_version_changes_sizing_and_can_return_to_v2(client):
     catalog = client.get("/api/rules")
     assert catalog.status_code == 200, catalog.text

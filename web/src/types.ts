@@ -119,6 +119,21 @@ export type Plan = {
   view: View;
   fills: Fill[];
   marks: Mark[];
+  actions: CorpAction[];
+};
+
+export type CorpAction = {
+  id: number;
+  action_date: string;
+  kind: string;
+  prev_close: number | null;
+  cash_per_share: number;
+  bonus_per_share: number;
+  price_factor: number;
+  share_factor: number;
+  cash_amount: number;
+  entitled_shares: number;
+  note: string;
 };
 
 export type Instrument = {

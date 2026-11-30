@@ -119,6 +119,23 @@ def _adjusted_lots(lots: list[Lot], corps: list[Corp]) -> list[tuple[Lot, Decima
     return adjusted
 
 
+def entitled_shares(buys: list[Lot], sells: list[Lot], corps: list[Corp], ex_date: date) -> Decimal:
+    """除权日前仍持有的股数。当天买入不算，更早的送转已经计入。"""
+    prior = [action for action in corps if action.action_date < ex_date]
+    adjusted_buys = _adjusted_lots([lot for lot in buys if lot.trade_date < ex_date], prior)
+    adjusted_sells = _adjusted_lots([lot for lot in sells if lot.trade_date < ex_date], prior)
+    original = sum((shares for _, _, shares in adjusted_buys), Decimal("0"))
+    sold = sum((shares for _, _, shares in adjusted_sells), Decimal("0"))
+    return original - sold
+
+
+def forward_adjust(prev_close: Decimal, cash_per_share: Decimal, bonus_per_share: Decimal) -> tuple[Decimal, Decimal]:
+    """前复权因子。历史价格乘价格因子，历史股数乘股数因子，除权后的价格不动。"""
+    share_factor = Decimal("1") + bonus_per_share
+    price_factor = (prev_close - cash_per_share) / prev_close / share_factor
+    return price_factor, share_factor
+
+
 def build_position(
     *,
     buys: list[Lot],

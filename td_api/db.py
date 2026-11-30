@@ -112,7 +112,12 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
   price_factor TEXT NOT NULL,
   share_factor TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  prev_close TEXT NOT NULL DEFAULT '',
+  cash_per_share TEXT NOT NULL DEFAULT '0',
+  bonus_per_share TEXT NOT NULL DEFAULT '0',
+  cash_amount TEXT NOT NULL DEFAULT '0',
+  entitled_shares TEXT NOT NULL DEFAULT '0'
 );
 
 CREATE TABLE IF NOT EXISTS weekly_reviews (
@@ -202,6 +207,16 @@ class Database:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(activity)")}
             if "subject" not in columns:
                 conn.execute("ALTER TABLE activity ADD COLUMN subject TEXT NOT NULL DEFAULT ''")
+            corp_columns = {row[1] for row in conn.execute("PRAGMA table_info(corporate_actions)")}
+            for name, ddl in (
+                ("prev_close", "TEXT NOT NULL DEFAULT ''"),
+                ("cash_per_share", "TEXT NOT NULL DEFAULT '0'"),
+                ("bonus_per_share", "TEXT NOT NULL DEFAULT '0'"),
+                ("cash_amount", "TEXT NOT NULL DEFAULT '0'"),
+                ("entitled_shares", "TEXT NOT NULL DEFAULT '0'"),
+            ):
+                if name not in corp_columns:
+                    conn.execute(f"ALTER TABLE corporate_actions ADD COLUMN {name} {ddl}")
             if conn.execute("SELECT id FROM account WHERE id = 1").fetchone() is None:
                 conn.execute(
                     "INSERT INTO account (id, risk_budget_pct) VALUES (1, '0.015')"

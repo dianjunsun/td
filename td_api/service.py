@@ -10,10 +10,10 @@ from zoneinfo import ZoneInfo
 from td_core.actions import build_actions
 from td_core.calendar import add_trading_days, calendar_warning, is_trading_day
 from td_core.handbook import HANDBOOK
-from td_core.num import money, store_decimal
+from td_core.num import money, px, store_decimal
 from td_core.quotes import QuoteError, normalize
 from td_core.params import RuleParams, pct_text, ratio_text
-from td_core.portfolio import Corp, Lot, Mark, PositionView, blocks_new_plan, build_position
+from td_core.portfolio import Corp, Lot, Mark, PositionView, blocks_new_plan, build_position, entitled_shares, forward_adjust
 from td_core.rules import (
     ASSET_CAPS,
     ASSET_LABELS,
@@ -834,7 +834,8 @@ class Service:
             trade += amount if row["side"] == "sell" else -amount
         trade = money(trade)
         net = money(contributed - withdrawn)
-        opening = money(cash - net - trade)
+        dividend = money(sum((dec(row["cash_amount"]) for row in conn.execute("SELECT cash_amount FROM corporate_actions")), Decimal("0")))
+        opening = money(cash - net - trade - dividend)
         contributors = [
             {
                 "name": item["name"],
@@ -852,6 +853,7 @@ class Service:
             "withdrawn": num(money(withdrawn), "0.01"),
             "net": num(net, "0.01"),
             "trade_cash": num(trade, "0.01"),
+            "dividend": num(dividend, "0.01"),
             "opening": num(opening, "0.01"),
             "contributors": contributors,
             "flows": public,
@@ -1032,6 +1034,185 @@ class Service:
                 ),
             )
             return {"id": cursor.lastrowid}
+
+    def record_dividend(self, plan_id: int, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        parsed = self._dividend_input(data)
+        with self.db.session() as conn:
+            plan = self._plan_row(conn, plan_id)
+            instrument = self._instrument_of_plan(conn, plan)
+            self._guard_dividend_day(conn, instrument["id"], parsed["day"], None)
+            booked = self._price_dividend(conn, plan["id"], instrument["id"], parsed, None)
+            self._insert_dividend(conn, instrument["id"], parsed, booked)
+            self._move_cash(conn, booked["cash"])
+            self._log(
+                conn, actor, "记入", instrument["code"], instrument["name"],
+                self._dividend_summary(parsed, booked),
+                subject="分红送转",
+            )
+            return {"ok": True}
+
+    def update_dividend(self, action_id: int, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        parsed = self._dividend_input(data)
+        with self.db.session() as conn:
+            row = self._dividend_row(conn, action_id)
+            instrument = dict(conn.execute("SELECT * FROM instruments WHERE id = ?", (row["instrument_id"],)).fetchone())
+            plan = conn.execute("SELECT id FROM plans WHERE instrument_id = ?", (instrument["id"],)).fetchone()
+            if plan is None:
+                raise ServiceError("找不到这只股票的仓位")
+            self._guard_dividend_day(conn, instrument["id"], parsed["day"], action_id)
+            booked = self._price_dividend(conn, plan["id"], instrument["id"], parsed, action_id)
+            self._move_cash(conn, booked["cash"] - dec(row["cash_amount"]))
+            conn.execute(
+                """
+                UPDATE corporate_actions
+                SET action_date = ?, kind = ?, price_factor = ?, share_factor = ?, note = ?,
+                    prev_close = ?, cash_per_share = ?, bonus_per_share = ?, cash_amount = ?, entitled_shares = ?
+                WHERE id = ?
+                """,
+                (*self._dividend_values(parsed, booked), action_id),
+            )
+            self._log(
+                conn, actor, "修改", instrument["code"], instrument["name"],
+                f"{row['note'] or row['action_date']} 改为 {self._dividend_summary(parsed, booked)}",
+                subject="分红送转",
+            )
+            return {"ok": True}
+
+    def withdraw_dividend(self, action_id: int, actor: tuple[str, str] = ("", "")) -> dict:
+        with self.db.session() as conn:
+            row = self._dividend_row(conn, action_id)
+            instrument = dict(conn.execute("SELECT * FROM instruments WHERE id = ?", (row["instrument_id"],)).fetchone())
+            later = conn.execute(
+                "SELECT id FROM corporate_actions WHERE instrument_id = ? AND action_date > ? AND id != ?",
+                (instrument["id"], row["action_date"], action_id),
+            ).fetchone()
+            if later is not None:
+                raise ServiceError("先撤回更晚的分红送转")
+            self._move_cash(conn, -dec(row["cash_amount"]))
+            conn.execute("DELETE FROM corporate_actions WHERE id = ?", (action_id,))
+            self._log(
+                conn, actor, "撤回", instrument["code"], instrument["name"],
+                f"撤回{row['note'] or '分红送转'}，除权日 {row['action_date']}，到账 {row['cash_amount']}",
+                subject="分红送转",
+            )
+            return {"ok": True}
+
+    def _dividend_input(self, data: dict) -> dict:
+        day = parse_day(data.get("action_date"))
+        require_trading_day(day)
+        prev = px(dec(data.get("prev_close")))
+        if prev <= 0:
+            raise ServiceError("除权前收盘要大于 0")
+        cash_ten = dec(data.get("cash_per_ten") or 0)
+        bonus_ten = dec(data.get("bonus_per_ten") or 0)
+        if cash_ten < 0 or bonus_ten < 0:
+            raise ServiceError("派息和送转不能为负")
+        cash_per = px(cash_ten / Decimal("10"))
+        bonus_per = px(bonus_ten / Decimal("10"))
+        if cash_per <= 0 and bonus_per <= 0:
+            raise ServiceError("要填写每10股派息或每10股送转")
+        if cash_per >= prev:
+            raise ServiceError("每股派息不能大于或等于除权前收盘")
+        price_factor, share_factor = forward_adjust(prev, cash_per, bonus_per)
+        if price_factor <= 0 or share_factor <= 0:
+            raise ServiceError("这样调整后价格或股数会变成 0")
+        return {
+            "day": day,
+            "prev": prev,
+            "cash_per": cash_per,
+            "bonus_per": bonus_per,
+            "price_factor": price_factor,
+            "share_factor": share_factor,
+            "kind": "bonus" if cash_per <= 0 else "dividend",
+            "note": self._scheme_text(cash_per, bonus_per),
+        }
+
+    def _scheme_text(self, cash_per: Decimal, bonus_per: Decimal) -> str:
+        parts = ["10"]
+        if cash_per > 0:
+            parts.append(f"派{self._plain(cash_per * 10)}")
+        if bonus_per > 0:
+            parts.append(f"送转{self._plain(bonus_per * 10)}")
+        return "".join(parts)
+
+    def _plain(self, value: Decimal) -> str:
+        text = format(value, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text
+
+    def _dividend_summary(self, parsed: dict, booked: dict) -> str:
+        return (
+            f"除权 {parsed['day'].isoformat()}，{parsed['note']}，除权前收盘 {self._plain(parsed['prev'])}，"
+            f"登记 {self._plain(booked['shares'])} 股，到账 {booked['cash']}"
+        )
+
+    def _guard_dividend_day(self, conn, instrument_id: int, day: date, skip_id: int | None) -> None:
+        rows = conn.execute(
+            "SELECT id, action_date FROM corporate_actions WHERE instrument_id = ?",
+            (instrument_id,),
+        ).fetchall()
+        for row in rows:
+            if skip_id is not None and row["id"] == skip_id:
+                continue
+            if row["action_date"] == day.isoformat():
+                raise ServiceError("这一天已经记过分红送转")
+            if row["action_date"] > day.isoformat():
+                raise ServiceError("先撤回更晚的分红送转")
+
+    def _price_dividend(self, conn, plan_id: int, instrument_id: int, parsed: dict, skip_id: int | None) -> dict:
+        fills = [
+            dict(item)
+            for item in conn.execute("SELECT * FROM fills WHERE plan_id = ? ORDER BY trade_date, id", (plan_id,))
+        ]
+        corps = []
+        for row in conn.execute("SELECT * FROM corporate_actions WHERE instrument_id = ?", (instrument_id,)):
+            if skip_id is not None and row["id"] == skip_id:
+                continue
+            corps.append(Corp(date.fromisoformat(row["action_date"]), dec(row["price_factor"]), dec(row["share_factor"])))
+        buys = [self._lot(row) for row in fills if row["side"] == "buy"]
+        sells = [self._lot(row) for row in fills if row["side"] == "sell"]
+        shares = entitled_shares(buys, sells, corps, parsed["day"])
+        if shares <= Decimal("0.0001"):
+            raise ServiceError("除权日之前没有持仓，这笔分红送转没有可调整的成交")
+        return {"shares": shares, "cash": money(shares * parsed["cash_per"])}
+
+    def _dividend_values(self, parsed: dict, booked: dict) -> tuple:
+        return (
+            parsed["day"].isoformat(),
+            parsed["kind"],
+            store_decimal(parsed["price_factor"]),
+            store_decimal(parsed["share_factor"]),
+            parsed["note"],
+            store_decimal(parsed["prev"]),
+            store_decimal(parsed["cash_per"]),
+            store_decimal(parsed["bonus_per"]),
+            store_decimal(booked["cash"]),
+            store_decimal(booked["shares"]),
+        )
+
+    def _insert_dividend(self, conn, instrument_id: int, parsed: dict, booked: dict) -> None:
+        conn.execute(
+            """
+            INSERT INTO corporate_actions (
+              instrument_id, action_date, kind, price_factor, share_factor, note, created_at,
+              prev_close, cash_per_share, bonus_per_share, cash_amount, entitled_shares
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (instrument_id, *self._dividend_values(parsed, booked)[:5], now_iso(), *self._dividend_values(parsed, booked)[5:]),
+        )
+
+    def _dividend_row(self, conn, action_id: int) -> dict:
+        row = conn.execute("SELECT * FROM corporate_actions WHERE id = ?", (action_id,)).fetchone()
+        if row is None:
+            raise ServiceError("找不到这笔分红送转")
+        return dict(row)
+
+    def _instrument_of_plan(self, conn, plan: dict) -> dict:
+        instrument = conn.execute("SELECT * FROM instruments WHERE id = ?", (plan["instrument_id"],)).fetchone()
+        if instrument is None:
+            raise ServiceError("找不到标的")
+        return dict(instrument)
 
     def add_weekly(self, data: dict) -> dict:
         day = parse_day(data.get("week_ending"))
@@ -1473,7 +1654,7 @@ class Service:
                         off_rule_fills=sum(1 for row in plan_fills if row["off_rule"]),
                     )
                 )
-            plans_public.append(self._public_plan(plan, instrument, view, plan_fills, plan_marks, nav, high, bundle["params"]))
+            plans_public.append(self._public_plan(plan, instrument, view, plan_fills, plan_marks, nav, high, bundle["params"], bundle["corps"]))
         warning_days = [day]
         for _meta, view in action_input:
             if view.cooling_until:
@@ -1604,7 +1785,23 @@ class Service:
             "high_vol_cap": 0.2,
         }
 
-    def _public_plan(self, plan, instrument, view: PositionView, fills, marks, nav: Decimal, high: bool, params: RuleParams) -> dict:
+    def _public_action(self, row) -> dict:
+        prev = row["prev_close"] if "prev_close" in row.keys() else ""
+        return {
+            "id": row["id"],
+            "action_date": row["action_date"],
+            "kind": row["kind"],
+            "prev_close": num(dec(prev), "0.0001") if prev else None,
+            "cash_per_share": num(dec(row["cash_per_share"] if "cash_per_share" in row.keys() else 0), "0.0001"),
+            "bonus_per_share": num(dec(row["bonus_per_share"] if "bonus_per_share" in row.keys() else 0), "0.0001"),
+            "price_factor": float(dec(row["price_factor"])),
+            "share_factor": float(dec(row["share_factor"])),
+            "cash_amount": num(dec(row["cash_amount"] if "cash_amount" in row.keys() else 0), "0.01"),
+            "entitled_shares": num(dec(row["entitled_shares"] if "entitled_shares" in row.keys() else 0), "0.0001"),
+            "note": row["note"],
+        }
+
+    def _public_plan(self, plan, instrument, view: PositionView, fills, marks, nav: Decimal, high: bool, params: RuleParams, corps=None) -> dict:
         return {
             "id": plan["id"],
             "instrument_id": instrument["id"],
@@ -1640,6 +1837,7 @@ class Service:
             "weight": num(view.market_value / nav, "0.000001") if nav > 0 else None,
             "view": self._public_view(view, params),
             "fills": [self._public_fill(row, instrument) for row in fills],
+            "actions": [self._public_action(row) for row in (corps or []) if row["instrument_id"] == instrument["id"]],
             "marks": [
                 {
                     "id": row["id"],
