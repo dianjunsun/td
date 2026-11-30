@@ -119,6 +119,35 @@ def _adjusted_lots(lots: list[Lot], corps: list[Corp]) -> list[tuple[Lot, Decima
     return adjusted
 
 
+def carrying_cost(buys: list[Lot], sells: list[Lot], corps: list[Corp]) -> tuple[Decimal, Decimal]:
+    """移动加权后的剩余股数和剩余成本。
+
+    卖出按当时单位成本结转，不把卖出金额从成本里扣。清仓后成本归零，
+    再买入只按新成交计价。前复权先调历史成交，再按时间做加权。
+    """
+    events = [("buy", lot, price, shares) for lot, price, shares in _adjusted_lots(buys, corps)]
+    events += [("sell", lot, price, shares) for lot, price, shares in _adjusted_lots(sells, corps)]
+    events.sort(key=lambda item: (item[1].trade_date, item[1].id))
+    held = Decimal("0")
+    cost_amt = Decimal("0")
+    for kind, _lot, price, shares in events:
+        if shares <= EPS:
+            continue
+        if kind == "buy":
+            cost_amt += price * shares
+            held += shares
+            continue
+        if held <= EPS:
+            continue
+        take = shares if shares < held else held
+        cost_amt -= cost_amt / held * take
+        held -= take
+        if held <= EPS:
+            held = Decimal("0")
+            cost_amt = Decimal("0")
+    return held, cost_amt
+
+
 def entitled_shares(buys: list[Lot], sells: list[Lot], corps: list[Corp], ex_date: date) -> Decimal:
     """除权日前仍持有的股数。当天买入不算，更早的送转已经计入。"""
     prior = [action for action in corps if action.action_date < ex_date]
@@ -201,12 +230,12 @@ def build_position(
     if held < -EPS:
         warnings.append("卖出股数超过买入股数，请核对公司行为因子")
         held = Decimal("0")
+    _carried, cost_amt = carrying_cost(buys, sells, corps)
 
     first_day = buys[0].trade_date
     first_lots = [(price, shares) for lot, price, shares in adjusted_buys if lot.trade_date == first_day]
     p0 = px(sum(price * shares for price, shares in first_lots) / sum(shares for _, shares in first_lots))
-    cost_num = sum((price * shares for _, price, shares in adjusted_buys), Decimal("0"))
-    cost = px(cost_num / original) if original > EPS else None
+    cost = px(cost_amt / held) if held > EPS else None
 
     def adj_mark(mark: Mark) -> Decimal:
         price_factor, _ = _factor(mark.trade_date, corps)
@@ -379,9 +408,8 @@ def build_position(
     unrealized = None
     if original > EPS and held <= EPS:
         realized = money(sum((lot.amount for lot in sells), Decimal("0")) - sum((lot.amount for lot in buys), Decimal("0")))
-    elif original > EPS and cost is not None:
-        cost_left = filled_amount * held / original
-        unrealized = money(market_value - cost_left)
+    elif held > EPS and cost is not None:
+        unrealized = money(market_value - cost_amt)
 
     band = profit_band(cost, high, rules)
     floor = cost if band in ("floor_30", "run_50") and cost is not None else None

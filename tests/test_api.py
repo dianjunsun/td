@@ -264,12 +264,81 @@ def test_rebuy_after_flat_stays_on_the_same_position(client):
     plans = [item for item in snapshot["plans"] if item["code"] == "600519"]
     assert len(plans) == 1
     assert plans[0]["view"]["shares"] == 100
-    assert plans[0]["view"]["c"] == pytest.approx(15)
+    assert plans[0]["view"]["c"] == pytest.approx(20)
     assert [(row["side"], row["price"], row["shares"]) for row in plans[0]["fills"]] == [
         ("buy", 10, 100),
         ("sell", 12, 100),
         ("buy", 20, 100),
     ]
+
+
+def test_partial_sale_keeps_unit_cost_and_new_buy_weights_remaining_shares(client):
+    client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 100,
+        "shares": 200,
+    })
+    client.post("/api/positions", json={
+        "code": "600519",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "sell",
+        "trade_date": "2026-11-25",
+        "price": 110,
+        "shares": 100,
+    })
+    added = client.post("/api/positions", json={
+        "code": "600519",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-26",
+        "price": 120,
+        "shares": 10,
+    })
+    assert added.status_code == 200, added.text
+    view = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()["plans"][0]["view"]
+    assert view["shares"] == 110
+    assert view["c"] == pytest.approx(101.8182, abs=0.0001)
+
+
+def test_subscription_after_a_loss_keeps_unit_nav(client):
+    put_account(client, cash=1_000_000, nav=1_000_000)
+    bought = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 100,
+        "shares": 100,
+    })
+    assert bought.status_code == 200, bought.text
+    marked = client.post("/api/positions", json={
+        "code": "600519",
+        "asset_type": "large_cap",
+        "action": "price",
+        "trade_date": "2026-11-26",
+        "price": 80,
+    })
+    assert marked.status_code == 200, marked.text
+    added = client.post("/api/capital", json={
+        "contributor": "张三",
+        "occurred_at": "2026-11-26T16:00",
+        "kind": "in",
+        "amount": 9980,
+    })
+    assert added.status_code == 200, added.text
+    assert added.json()["units"] == 1_010_000
+    account = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()["account"]
+    assert account["units"] == 1_010_000
+    assert account["cash"] == 999_980
 
 
 def test_already_split_plans_collapse_when_the_book_is_read(client, tmp_path):
@@ -395,6 +464,11 @@ def test_capital_flows_move_cash_without_typing_assets(client):
     assert book["cash"] == 1_200_000
     assert book["contributed"] == 200000
     assert book["opening"] == 1_000_000
+    assert book["principal"] == 1_200_000
+    assert book["units"] == 1_200_000
+    snap = client.get("/api/snapshot", params={"as_of": "2026-11-27"}).json()["account"]
+    assert snap["principal"] == 1_200_000
+    assert snap["units"] == 1_200_000
     assert book["contributors"][0]["name"] == "张三"
     assert book["flows"][0]["kind_label"] == "出资"
     bought = client.post("/api/positions", json={

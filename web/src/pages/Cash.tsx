@@ -31,6 +31,8 @@ type Book = {
   trade_cash: number;
   dividend: number;
   opening: number;
+  principal: number;
+  units: number;
   contributors: Contributor[];
   flows: Flow[];
 };
@@ -143,13 +145,14 @@ export function CashPage({ gate }: { gate: Gate }) {
           </label>
         ) : null}
       </div>
-      <p className="hint">当前现金等于期初现金、净出资、买卖净额和分红到账。仓位页的总资产等于这里的现金加上持仓市值。</p>
+      <p className="hint">当前现金等于期初现金、净出资、买卖净额和分红到账。实收资本是份额：期初现金按单位净值 1.0000 计入，之后的出资和撤资按当时单位净值折算。仓位页的单位净值等于资产净值除以这里的实收资本。</p>
       <div className="summary">
         <div><div className="hint">当前现金</div><div className="stat">{money(book?.cash)}</div></div>
         <div><div className="hint">期初现金</div><div className="stat">{money(book?.opening)}</div><div className="hint">记出资之前已在账上</div></div>
         <div><div className="hint">累计出资</div><div className="stat">{money(book?.contributed)}</div></div>
         <div><div className="hint">累计撤资</div><div className="stat">{money(book?.withdrawn)}</div></div>
         <div><div className="hint">净出资</div><div className="stat">{money(book?.net)}</div></div>
+        <div><div className="hint">实收资本</div><div className="stat">{money(book?.units)}</div><div className="hint">份额，进出按当时净值折算</div></div>
         <div><div className="hint">买卖净额</div><div className="stat">{money(book?.trade_cash)}</div><div className="hint">卖出减去买入</div></div>
         <div><div className="hint">分红到账</div><div className="stat">{money(book?.dividend)}</div><div className="hint">现金分红，不算出资</div></div>
       </div>

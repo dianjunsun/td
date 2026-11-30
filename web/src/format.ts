@@ -10,6 +10,11 @@ export function money(value: number | null | undefined): string {
   return value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+export function unit(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "—";
+  return value.toLocaleString("zh-CN", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+}
+
 export function px(value: number | null | undefined): string {
   if (value == null || Number.isNaN(value)) return "—";
   return value.toLocaleString("zh-CN", { maximumFractionDigits: 4 });

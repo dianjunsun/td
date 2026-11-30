@@ -207,6 +207,14 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .shock-table col.entry { width: 9%; }
 .shock-table col.money { width: 10%; }
 .shock-table col.act { width: 7%; }
+.lot-table col.stock { width: 12%; }
+.lot-table col.side { width: 8%; }
+.lot-table col.entry { width: 9%; }
+.lot-table col.px { width: 8%; }
+.lot-table col.money { width: 11%; }
+.lot-table col.pct { width: 9%; }
+.lot-table col.act { width: 8%; }
+.lot-table tr.impact td { padding-top: 0; color: var(--muted); font-size: 12px; }
 .shock-table tr { cursor: default; }
 .shock-table th,
 .shock-table td { vertical-align: middle; }

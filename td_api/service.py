@@ -13,7 +13,7 @@ from td_core.handbook import HANDBOOK
 from td_core.num import money, px, store_decimal
 from td_core.quotes import QuoteError, normalize
 from td_core.params import RuleParams, pct_text, ratio_text
-from td_core.portfolio import Corp, Lot, Mark, PositionView, blocks_new_plan, build_position, entitled_shares, forward_adjust
+from td_core.portfolio import Corp, Lot, Mark, PositionView, blocks_new_plan, build_position, carrying_cost, entitled_shares, forward_adjust
 from td_core.rules import (
     ASSET_CAPS,
     ASSET_LABELS,
@@ -224,7 +224,8 @@ class Service:
                 (date.fromisoformat(row["as_of"]), dec(row["nav"]))
                 for row in conn.execute("SELECT as_of, nav FROM nav_snapshots WHERE as_of <= ? ORDER BY as_of, id", (day.isoformat(),))
             ]
-        return self._public_snapshot(day, bundle, weekly, notes, nav_points)
+            capital = self._capital_public(conn)
+        return self._public_snapshot(day, bundle, weekly, notes, nav_points, capital)
 
     def update_account(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
         day = parse_day(data.get("as_of"))
@@ -820,6 +821,99 @@ class Service:
             raise ServiceError("这样改完现金会变成负数")
         conn.execute("UPDATE account SET cash = ? WHERE id = 1", (store_decimal(cash),))
 
+    def _fund_units(self, conn, opening: Decimal) -> Decimal:
+        """实收资本。期初现金按 1.0000 计份额，之后的出资和撤资按当时单位净值折算。"""
+        flows = [
+            dict(row)
+            for row in conn.execute("SELECT * FROM capital_flows ORDER BY occurred_at, id")
+        ]
+        fills = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT fills.*, plans.instrument_id AS instrument_id
+                FROM fills JOIN plans ON plans.id = fills.plan_id
+                """
+            )
+        ]
+        marks = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT marks.*, plans.instrument_id AS instrument_id
+                FROM marks JOIN plans ON plans.id = marks.plan_id
+                """
+            )
+        ]
+        corps: dict[int, list[Corp]] = {}
+        for row in conn.execute("SELECT * FROM corporate_actions"):
+            corps.setdefault(row["instrument_id"], []).append(
+                Corp(date.fromisoformat(row["action_date"]), dec(row["price_factor"]), dec(row["share_factor"]))
+            )
+        dividends = [
+            (row["action_date"] + "T09:00:00", dec(row["cash_amount"]))
+            for row in conn.execute("SELECT action_date, cash_amount FROM corporate_actions")
+        ]
+
+        def cash_moves(moment: str) -> Decimal:
+            total = Decimal("0")
+            for row in fills:
+                if row["trade_date"] + "T15:00:00" > moment:
+                    continue
+                amount = dec(row["amount"])
+                total += amount if row["side"] == "sell" else -amount
+            for stamp, amount in dividends:
+                if stamp <= moment:
+                    total += amount
+            return total
+
+        def market_value(moment: str) -> Decimal:
+            day = date.fromisoformat(moment[:10])
+            grouped: dict[int, dict[str, list[Lot]]] = {}
+            for row in fills:
+                if row["trade_date"] + "T15:00:00" > moment:
+                    continue
+                bucket = grouped.setdefault(row["instrument_id"], {"buys": [], "sells": []})
+                bucket["sells" if row["side"] == "sell" else "buys"].append(self._lot(row))
+            prices: dict[int, tuple[str, int, Decimal]] = {}
+            for row in marks:
+                if row["trade_date"] > day.isoformat():
+                    continue
+                key = (row["trade_date"], row["id"])
+                current = prices.get(row["instrument_id"])
+                if current is None or key > (current[0], current[1]):
+                    prices[row["instrument_id"]] = (row["trade_date"], row["id"], dec(row["price"]))
+            total = Decimal("0")
+            for instrument_id, lots in grouped.items():
+                actions = [action for action in corps.get(instrument_id, []) if action.action_date.isoformat() + "T09:00:00" <= moment]
+                held, cost_amt = carrying_cost(lots["buys"], lots["sells"], actions)
+                if held <= Decimal("0.0001"):
+                    continue
+                marked = prices.get(instrument_id)
+                price = marked[2] if marked is not None else cost_amt / held
+                total += held * price
+            return total
+
+        units = opening if opening > 0 else Decimal("0")
+        moved = Decimal("0")
+        for row in flows:
+            moment = row["occurred_at"]
+            assets = opening + moved + cash_moves(moment) + market_value(moment)
+            amount = dec(row["amount"])
+            if units <= Decimal("0.0001"):
+                if row["kind"] == "out":
+                    raise ServiceError("还没有实收资本，不能撤资")
+                delta = amount
+            else:
+                if assets <= 0:
+                    raise ServiceError("单位净值不是正数，不能按这个时点折算份额")
+                delta = money(amount / (assets / units))
+                if row["kind"] == "out" and delta > units + Decimal("0.01"):
+                    raise ServiceError("撤资折算的份额超过实收资本")
+            units = money(units + delta if row["kind"] == "in" else units - delta)
+            moved += amount if row["kind"] == "in" else -amount
+        return units
+
     def _capital_public(self, conn) -> dict:
         flows = [dict(row) for row in conn.execute("SELECT * FROM capital_flows ORDER BY occurred_at DESC, id DESC")]
         contributed = Decimal("0")
@@ -860,6 +954,8 @@ class Service:
         net = money(contributed - withdrawn)
         dividend = money(sum((dec(row["cash_amount"]) for row in conn.execute("SELECT cash_amount FROM corporate_actions")), Decimal("0")))
         opening = money(cash - net - trade - dividend)
+        principal = money(opening + net)
+        units = self._fund_units(conn, opening)
         contributors = [
             {
                 "name": item["name"],
@@ -879,6 +975,8 @@ class Service:
             "trade_cash": num(trade, "0.01"),
             "dividend": num(dividend, "0.01"),
             "opening": num(opening, "0.01"),
+            "principal": num(principal, "0.01"),
+            "units": num(units, "0.01"),
             "contributors": contributors,
             "flows": public,
         }
@@ -1634,7 +1732,7 @@ class Service:
             "rule": rule_row,
         }
 
-    def _public_snapshot(self, day: date, bundle: dict, weekly: list[dict], notes: list[dict], nav_points) -> dict:
+    def _public_snapshot(self, day: date, bundle: dict, weekly: list[dict], notes: list[dict], nav_points, capital: dict) -> dict:
         account = bundle["account"]
         assessed = bundle["assessed"]
         nav = dec(account["nav"])
@@ -1706,6 +1804,8 @@ class Service:
             "halt_active": assessed["halt_active"],
             "regime_reasons": assessed["reasons"],
             "suggested_nav": num(money(dec(account["cash"]) + gross), "0.01"),
+            "principal": capital["principal"],
+            "units": capital["units"],
             "calendar_warning": calendar_warning(warning_days),
         }
         params = bundle["params"]

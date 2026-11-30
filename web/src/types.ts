@@ -178,6 +178,8 @@ export type Snapshot = {
     halt_active: boolean;
     regime_reasons: string[];
     suggested_nav: number;
+    principal: number;
+    units: number;
     calendar_warning: string | null;
   };
   portfolio: {
