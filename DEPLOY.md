@@ -84,13 +84,6 @@ Environment=TD_REDIS=redis://127.0.0.1:6379/0
 Environment=TD_DATA_DIR=/opt/td/data/users
 Environment=TD_LEGACY=/opt/td/data/td.db
 Environment=TD_ADMINS=
-Environment=TD_OSS_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com
-Environment=TD_OSS_BUCKET=tdsite
-Environment=TD_OSS_ACCESS_KEY_ID=你的AccessKeyId
-Environment=TD_OSS_ACCESS_KEY_SECRET=你的AccessKeySecret
-Environment=TD_OSS_PREFIX=td-backups
-Environment=TD_BACKUP_INTERVAL=86400
-Environment=TD_BACKUP_KEEP=14
 ExecStart=/opt/td/.venv/bin/python -m td_api
 Restart=on-failure
 RestartSec=3
@@ -106,7 +99,16 @@ sudo systemctl status td --no-pager
 
 `WorkingDirectory` 必须是仓库根目录。账本路径不写绝对路径时，会相对这个目录。
 
-Bucket 名称是 `tdsite`。`TD_OSS_ACCESS_KEY_ID` 和 `TD_OSS_ACCESS_KEY_SECRET` 按第 8 节在阿里云控制台创建。Bucket 还没建好、或密钥还没填时，先删掉 `TD_OSS_` 和 `TD_BACKUP_` 这几行再启动。留着占位密钥的话，网站能开，但会按间隔记一次备份失败。
+OSS 不写在主单元里，用仓库里的 drop-in 覆盖。先把占位符改成第 8 节拿到的 Bucket 和 AccessKey，再装上：
+
+```bash
+sudo mkdir -p /etc/systemd/system/td.service.d
+sudo cp /opt/td/deploy/td.service.d/oss.conf /etc/systemd/system/td.service.d/oss.conf
+sudo systemctl daemon-reload
+sudo systemctl restart td
+```
+
+这份文件会盖过主单元里的同名变量。Bucket 还没建好、或密钥还是占位符时，先不要复制。留着占位密钥的话，网站能开，但会按间隔记一次备份失败。对象键前缀不写时用 `td-backups`。
 
 在服务器上先确认本机已经起来：
 
@@ -227,7 +229,7 @@ Bucket 名称是 `tdsite`，对应环境变量 `TD_OSS_BUCKET=tdsite`。
 
 1. 顶部搜索「对象存储 OSS」，打开 [Bucket 列表](https://oss.console.aliyun.com/bucket)。
 2. 点「创建 Bucket」。
-3. Bucket 名称填 `tdsite`。这个名字全局唯一；如果提示已被占用，说明这个名字已经有人用了，需要换一个并同时改 systemd 里的 `TD_OSS_BUCKET`。
+3. Bucket 名称填 `tdsite`。这个名字全局唯一；如果提示已被占用，说明这个名字已经有人用了，需要换一个并同时改 `deploy/td.service.d/oss.conf` 里的 `TD_OSS_BUCKET`。
 4. 地域选离云服务器近的，例如华东 1（杭州）。创建页给出的外网 Endpoint 填进 `TD_OSS_ENDPOINT`。杭州是 `https://oss-cn-hangzhou.aliyuncs.com`。
 5. 存储类型选「标准存储」，读写权限选「私有」，阻止公共访问保持开启。
 6. 创建完成后，点进该 Bucket 的「概览」，再核对一次名称和 Endpoint。
@@ -258,7 +260,7 @@ AccessKeyId 和 AccessKeySecret 属于一个只用来备份的 RAM 用户。Secr
 
 4. 回到 `td-backup` 这个用户，「权限」里新增授权，把 `td-backup-oss` 授给它。这样这对密钥只能读写这一个 Bucket。
 
-把这三项和 Endpoint 写进第 4 节的 systemd，然后 `sudo systemctl daemon-reload && sudo systemctl restart td`。写好并重启之后，服务每次启动会先备份一份，然后按 `TD_BACKUP_INTERVAL` 重复。默认 86400 秒，也就是每天一次，并在 OSS 上保留最近 `TD_BACKUP_KEEP` 份（默认 14 份），更早的对象会删掉。设成 `TD_BACKUP_INTERVAL=0` 就只关自动备份，手动命令还能用。四项没配全时不会备份，网站照常开。
+把 Endpoint、Bucket 和这对密钥写进 `deploy/td.service.d/oss.conf`，按第 4 节复制到 `/etc/systemd/system/td.service.d/oss.conf`，然后 `sudo systemctl daemon-reload && sudo systemctl restart td`。写好并重启之后，服务每次启动会先备份一份，然后按 `TD_BACKUP_INTERVAL` 重复。默认 86400 秒，也就是每天一次，并在 OSS 上保留最近 `TD_BACKUP_KEEP` 份（默认 14 份），更早的对象会删掉。设成 `TD_BACKUP_INTERVAL=0` 就只关自动备份，手动命令还能用。四项没配全时不会备份，网站照常开。
 
 更新代码后要重新装依赖，否则没有 `oss2`：
 
@@ -276,7 +278,7 @@ cd /opt/td
 .venv/bin/python -m td_api.backup list
 ```
 
-迁到另一台机器时，新机器按第 1 到第 5 节装好程序和 Redis，systemd 里写同一套 OSS 变量。然后停服务、恢复、再启动。服务开着时去恢复，磁盘上的库会换掉，进程仍拿着旧连接，账是旧的，所以必须先停。
+迁到另一台机器时，新机器按第 1 到第 5 节装好程序和 Redis，并把同一份 `oss.conf` 放到 systemd drop-in。然后停服务、恢复、再启动。服务开着时去恢复，磁盘上的库会换掉，进程仍拿着旧连接，账是旧的，所以必须先停。
 
 ```bash
 sudo systemctl stop td
