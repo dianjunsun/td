@@ -24,7 +24,10 @@ CREATE TABLE IF NOT EXISTS account (
   trend_weakened INTEGER NOT NULL DEFAULT 0,
   assumption_failed INTEGER NOT NULL DEFAULT 0,
   risk_budget_pct TEXT NOT NULL DEFAULT '0.015',
-  halt_new_until TEXT
+  halt_new_until TEXT,
+  nav_factor TEXT NOT NULL DEFAULT '1',
+  reported_nav TEXT,
+  reported_system_nav TEXT
 );
 
 CREATE TABLE IF NOT EXISTS nav_snapshots (
@@ -217,6 +220,14 @@ class Database:
             ):
                 if name not in corp_columns:
                     conn.execute(f"ALTER TABLE corporate_actions ADD COLUMN {name} {ddl}")
+            account_columns = {row[1] for row in conn.execute("PRAGMA table_info(account)")}
+            for name, ddl in (
+                ("nav_factor", "TEXT NOT NULL DEFAULT '1'"),
+                ("reported_nav", "TEXT"),
+                ("reported_system_nav", "TEXT"),
+            ):
+                if name not in account_columns:
+                    conn.execute(f"ALTER TABLE account ADD COLUMN {name} {ddl}")
             if conn.execute("SELECT id FROM account WHERE id = 1").fetchone() is None:
                 conn.execute(
                     "INSERT INTO account (id, risk_budget_pct) VALUES (1, '0.015')"

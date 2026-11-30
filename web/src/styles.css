@@ -277,6 +277,9 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .symbol-title strong { font-variant-numeric: tabular-nums; }
 .symbol-title span { color: var(--muted); font-weight: 500; }
 .summary { display: flex; flex-wrap: wrap; gap: 16px 40px; }
+.nav-adjust { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin: 4px 0 8px; }
+.nav-adjust label { min-width: 148px; }
+.nav-adjust .hint { flex-basis: 100%; margin: 0; }
 .summary > div { min-width: 108px; }
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 16px; }
 .bar { height: 8px; background: #e4dccb; border-radius: 99px; overflow: hidden; }

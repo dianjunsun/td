@@ -731,6 +731,43 @@ class Service:
             )
             return [_public_activity(row) for row in rows]
 
+    def set_nav_report(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        """用托管报告净值对齐当前系统净值，得到之后一直沿用的修正系数。"""
+        if data.get("clear"):
+            with self.db.session() as conn:
+                conn.execute(
+                    "UPDATE account SET nav_factor = '1', reported_nav = NULL, reported_system_nav = NULL WHERE id = 1"
+                )
+                self._log(conn, actor, "修改", "", "", "清除净值修正，系数回到 1", subject="修正净值")
+            return {"nav_factor": 1, "reported_nav": None, "reported_system_nav": None}
+        system = px(dec(data.get("system_nav")))
+        typed_factor = dec(data.get("nav_factor"))
+        if typed_factor > 0:
+            if system <= 0:
+                raise ServiceError("系统净值要大于 0")
+            factor = typed_factor.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+            reported = px(system * factor)
+        else:
+            reported = px(dec(data.get("reported_nav")))
+            if reported <= 0 or system <= 0:
+                raise ServiceError("报告净值和系统净值都要大于 0")
+            factor = (reported / system).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP)
+        with self.db.session() as conn:
+            conn.execute(
+                "UPDATE account SET nav_factor = ?, reported_nav = ?, reported_system_nav = ? WHERE id = 1",
+                (store_decimal(factor), store_decimal(reported), store_decimal(system)),
+            )
+            self._log(
+                conn, actor, "修改", "", "",
+                f"报告净值 {reported}，当时系统净值 {system}，修正系数 {factor}",
+                subject="修正净值",
+            )
+        return {
+            "nav_factor": num(factor, "0.00000001"),
+            "reported_nav": num(reported, "0.0001"),
+            "reported_system_nav": num(system, "0.0001"),
+        }
+
     def capital_view(self) -> dict:
         with self.db.session() as conn:
             return self._capital_public(conn)
@@ -1806,6 +1843,9 @@ class Service:
             "suggested_nav": num(money(dec(account["cash"]) + gross), "0.01"),
             "principal": capital["principal"],
             "units": capital["units"],
+            "nav_factor": num(dec(account["nav_factor"]) if account["nav_factor"] not in (None, "") else Decimal("1"), "0.00000001"),
+            "reported_nav": num(dec(account["reported_nav"]), "0.0001") if account["reported_nav"] not in (None, "") else None,
+            "reported_system_nav": num(dec(account["reported_system_nav"]), "0.0001") if account["reported_system_nav"] not in (None, "") else None,
             "calendar_warning": calendar_warning(warning_days),
         }
         params = bundle["params"]

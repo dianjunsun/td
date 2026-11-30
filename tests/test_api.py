@@ -307,6 +307,29 @@ def test_partial_sale_keeps_unit_cost_and_new_buy_weights_remaining_shares(clien
     assert view["c"] == pytest.approx(101.8182, abs=0.0001)
 
 
+def test_reported_nav_becomes_a_factor_on_the_system_nav(client):
+    put_account(client, cash=1_000_000, nav=1_000_000)
+    saved = client.post("/api/account/nav-report", json={"reported_nav": 0.78, "system_nav": 0.8})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["nav_factor"] == pytest.approx(0.975)
+    assert saved.json()["reported_nav"] == pytest.approx(0.78)
+    assert saved.json()["reported_system_nav"] == pytest.approx(0.8)
+    account = client.get("/api/snapshot", params={"as_of": "2026-11-27"}).json()["account"]
+    assert account["nav_factor"] == pytest.approx(0.975)
+    logged = client.get("/api/activity").json()["items"]
+    assert logged[0]["subject"] == "修正净值"
+    direct = client.post("/api/account/nav-report", json={"nav_factor": 0.975, "system_nav": 0.8})
+    assert direct.status_code == 200, direct.text
+    assert direct.json()["nav_factor"] == pytest.approx(0.975)
+    assert direct.json()["reported_nav"] == pytest.approx(0.78)
+    cleared = client.post("/api/account/nav-report", json={"clear": True})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["nav_factor"] == 1
+    again = client.get("/api/snapshot", params={"as_of": "2026-11-27"}).json()["account"]
+    assert again["nav_factor"] == 1
+    assert again["reported_nav"] is None
+
+
 def test_subscription_after_a_loss_keeps_unit_nav(client):
     put_account(client, cash=1_000_000, nav=1_000_000)
     bought = client.post("/api/positions", json={

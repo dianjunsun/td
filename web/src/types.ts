@@ -180,6 +180,9 @@ export type Snapshot = {
     suggested_nav: number;
     principal: number;
     units: number;
+    nav_factor: number;
+    reported_nav: number | null;
+    reported_system_nav: number | null;
     calendar_warning: string | null;
   };
   portfolio: {

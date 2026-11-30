@@ -134,6 +134,23 @@ export function PositionsPage({ gate }: { gate: Gate }) {
     setRefreshMs(next);
   }
 
+  const [reporting, setReporting] = useState(false);
+  async function saveReport(reported: number, systemNav: number, clear = false, navFactor = 0) {
+    setReporting(true);
+    try {
+      await api("/api/account/nav-report", {
+        method: "POST",
+        body: JSON.stringify({ reported_nav: reported, system_nav: systemNav, nav_factor: navFactor, clear, owner_id: owner }),
+      });
+      await reload();
+      gate.report("");
+    } catch (error) {
+      gate.report(error);
+    } finally {
+      setReporting(false);
+    }
+  }
+
   async function updateNow() {
     setPulling(true);
     try {
@@ -154,8 +171,9 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const combinedCode = typeof selected === "string" && selected.startsWith("c:") ? selected.slice(2) : "";
   const combinedRow = merged?.rows.find((row) => row.plan.code === combinedCode) || null;
   const account = merged
-    ? { ...gate.snap.account, cash: merged.cash, principal: merged.principal, units: merged.units, regime_cap: merged.regimeCap ?? 0 }
+    ? { ...gate.snap.account, cash: merged.cash, principal: merged.principal, units: merged.units, nav_factor: blendedFactor(foreigns, live, params.anchor_multiple), reported_nav: null, reported_system_nav: null, regime_cap: merged.regimeCap ?? 0 }
     : snap?.account ?? null;
+  const bookFactor = account?.nav_factor && account.nav_factor > 0 ? account.nav_factor : 1;
   const activeCode = combinedRow?.plan.code || plan?.code || positionCode(draftCode);
   const showForm = !combined && !combinedRow && !(owner && !foreign && typeof selected === "number");
 
@@ -179,6 +197,9 @@ export function PositionsPage({ gate }: { gate: Gate }) {
         onRefresh={chooseRefresh}
         onUpdate={updateNow}
         onOpenCash={combined ? undefined : () => gate.go("cash")}
+        onReport={combined ? undefined : (reported, systemNav, navFactor) => saveReport(reported, systemNav, false, navFactor || 0)}
+        onClear={combined ? undefined : () => saveReport(0, 0, true)}
+        reporting={reporting}
         onOpen={(id) => {
           const row = rows.find((item) => item.plan.id === id);
           if (combined && row) setSelected(`c:${row.plan.code}`);
@@ -216,6 +237,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
+                <span><span>修正后市值</span><b>{money(adjustedValue(row, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
                 <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
               </span>
@@ -234,6 +256,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
+                <span><span>修正后市值</span><b>{money(scaled(stats.value, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
                 <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
               </span>
@@ -261,6 +284,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           rows={rows}
           cash={account?.cash ?? 0}
           units={account?.units ?? account?.principal ?? 0}
+          factor={account?.nav_factor && account.nav_factor > 0 ? account.nav_factor : 1}
           quotes={live}
           anchorMultiple={params.anchor_multiple}
           onDraftCode={setDraftCode}
@@ -277,11 +301,12 @@ type Holder = {
   planId: number;
   plan: Plan;
   live: Live;
+  factor: number;
 };
 type Row = { plan: Plan; live: Live; holders?: Holder[] };
-type SortKey = "value" | "pnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
+type SortKey = "value" | "adjValue" | "pnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
 
-function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, activeCode, onRefresh, onUpdate, onOpenCash, onOpen }: {
+function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen }: {
   rows: Row[];
   parts?: Row[];
   account: Snapshot["account"] | null;
@@ -299,6 +324,9 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
   onRefresh: (next: number) => void;
   onUpdate: () => void;
   onOpenCash?: () => void;
+  onReport?: (reported: number, systemNav: number, navFactor?: number) => Promise<void>;
+  onClear?: () => Promise<void>;
+  reporting?: boolean;
   onOpen: (id: number) => void;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("value");
@@ -309,11 +337,17 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
   const pnlPct = rate(pnl, cost);
   const cash = account?.cash ?? 0;
   const units = account?.units ?? account?.principal ?? 0;
+  const factor = account?.nav_factor && account.nav_factor > 0 ? account.nav_factor : 1;
   const assets = cash + value;
+  const assetsShown = scaled(assets, factor) ?? assets;
   const navNow = unitNav(assets, units);
+  const navShown = shownNav(assets, units, factor);
+  const [reportText, setReportText] = useState("");
+  const [factorText, setFactorText] = useState("");
+  const [adjustMode, setAdjustMode] = useState<"report" | "factor">("report");
   const base = assets > 0 ? assets : 0;
   const baseLabel = "占总资产";
-  const sorted = [...rows].sort((a, b) => compareRow(a, b, sortKey, sortDir, base, base));
+  const sorted = [...rows].sort((a, b) => compareRow(a, b, sortKey, sortDir, base, base, factor));
   const grouped = parts ?? rows;
   const types = groupRows(grouped, (plan) => plan.asset_type, (plan) => plan.asset_label, (plan) => params.asset_caps[plan.asset_type] ?? plan.asset_cap);
   const industries = groupRows(grouped, (plan) => plan.industry, (plan) => plan.industry, () => params.industry_cap);
@@ -340,15 +374,18 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
       <p className="hint">
         {combined
           ? (bookCount
-            ? `这是 ${bookCount} 个账本的现金和持仓加在一起。同一只股票按股数加总，成本按持股加权。分类上限用的是你自己的规则。`
+            ? `这是 ${bookCount} 个账本的现金和持仓加在一起。同一只股票按股数加总，成本按持股加权。修正后总资产按各账本自己的系数折算后再相加。分类上限用的是你自己的规则。`
             : "正在汇总各账本…")
           : admin
-            ? "资产净值是现金加持仓市值。单位净值等于资产净值除以实收资本，跟着现价变。期初现金按 1.0000 折成份额，之后出资和撤资按当时单位净值折算。左上角选「全部」，看所有人加在一起。"
-            : "资产净值是现金加持仓市值。单位净值等于资产净值除以实收资本，跟着现价变。期初现金按 1.0000 折成份额，之后出资和撤资按当时单位净值折算。"}
+            ? "系统总资产是现金加持仓市值。修正后总资产等于系统总资产乘修正系数，修正后净值等于修正后总资产除以实收资本。个股修正后市值用同一个系数。左上角选「全部」，看所有人加在一起。"
+            : "系统总资产是现金加持仓市值。修正后总资产等于系统总资产乘修正系数，修正后净值等于修正后总资产除以实收资本。个股修正后市值用同一个系数。期初现金按 1.0000 折成份额，之后出资和撤资按当时单位净值折算。"}
       </p>
       <div className="summary">
         <div><div className="hint">总资产</div><div className="stat">{money(assets)}</div><div className="hint">现金 + 持仓市值</div></div>
-        <div><div className="hint">单位净值</div><div className="stat">{unit(navNow)}</div><div className="hint">{units > 0 ? `资产净值 / 实收资本 ${money(units)}` : "还没有实收资本"}</div></div>
+        <div><div className="hint">修正后总资产</div><div className="stat">{money(assetsShown)}</div><div className="hint">总资产 × 修正系数</div></div>
+        <div><div className="hint">系统单位净值</div><div className="stat">{unit(navNow)}</div><div className="hint">{units > 0 ? `总资产 / 实收资本 ${money(units)}` : "行情和现金算出"}</div></div>
+        <div><div className="hint">修正后净值</div><div className="stat">{unit(navShown)}</div><div className="hint">{units > 0 ? "修正后总资产 / 实收资本" : "还没有实收资本"}</div></div>
+        <div><div className="hint">修正系数</div><div className="stat">{coef(factor)}</div><div className="hint">{account?.reported_nav != null ? `对齐时系统 ${unit(account.reported_system_nav)}，报告 ${unit(account.reported_nav)}` : combined ? "各账本按资产加权" : "还没按托管报告修正"}</div></div>
         <div>
           <div className="hint">现金</div>
           <div className="stat">{money(cash)}</div>
@@ -359,6 +396,43 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
         <div><div className="hint">浮动盈亏</div><div className={`stat ${tone(pnl)}`}>{money(pnl)}</div></div>
         <div><div className="hint">盈亏比例</div><div className={`stat ${tone(pnlPct)}`}>{pct(pnlPct)}</div><div className="hint">相对持仓成本 {money(cost)}</div></div>
       </div>
+      {onReport ? (
+        <form className="nav-adjust" onSubmit={(event) => {
+          event.preventDefault();
+          if (navNow == null) return;
+          if (adjustMode === "factor") {
+            const nextFactor = Number(factorText);
+            if (!(nextFactor > 0)) return;
+            onReport(0, navNow, nextFactor).then(() => { setReportText(""); setFactorText(""); });
+            return;
+          }
+          const reported = Number(reportText);
+          if (!(reported > 0)) return;
+          onReport(reported, navNow).then(() => { setReportText(""); setFactorText(""); });
+        }}>
+          <label>报告净值
+            <input aria-label="报告净值" value={reportText} inputMode="decimal" placeholder="例如 0.78" onChange={(event) => {
+              const text = event.target.value;
+              setAdjustMode("report");
+              setReportText(text);
+              const next = Number(text);
+              setFactorText(navNow != null && next > 0 ? trimFactor(next / navNow) : "");
+            }} />
+          </label>
+          <label>修正系数
+            <input aria-label="修正系数" value={factorText} inputMode="decimal" placeholder={coef(factor)} onChange={(event) => {
+              const text = event.target.value;
+              setAdjustMode("factor");
+              setFactorText(text);
+              const next = Number(text);
+              setReportText(navNow != null && next > 0 ? trimFactor(navNow * next) : "");
+            }} />
+          </label>
+          <button className="btn" type="submit" disabled={reporting || navNow == null || !((adjustMode === "factor" ? Number(factorText) : Number(reportText)) > 0)}>按这个修正</button>
+          {onClear && factor !== 1 ? <button className="btn secondary" type="button" disabled={reporting} onClick={() => onClear?.().then(() => { setReportText(""); setFactorText(""); })}>清除修正</button> : null}
+          <p className="hint">报告净值和修正系数填一个，另一个跟着变。系数 = 报告净值 / 此刻的系统单位净值。直接改系数时，报告净值按系统净值乘上这个系数。之后每天先重算系统总资产和系统净值，再乘系数，得到修正后总资产和修正后净值。个股修正后市值用同一个系数，账上现金不改。</p>
+        </form>
+      ) : factor !== 1 ? <p className="hint">全部账本的修正系数按各账本资产加权。要改某一本，先切到那本账。</p> : null}
       <Fold title="分类仓位">
         <GroupTable title="股票类型" rows={types} base={base} baseLabel={baseLabel} />
         <GroupTable title="行业" rows={industries} base={base} baseLabel={baseLabel} />
@@ -370,7 +444,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
             ，上限 {pct(params.high_vol_group_cap)}。
           </p>
         ) : null}
-        <p className="hint">{refreshText(refreshMs, source, refreshedAt)}{combined ? "点进某一只，看各人分别持有多少。" : "点进某一只看成交。"}成本占比是这只剩余成本占资产净值，市值占比在「占总资产」。单位成本按剩余股数移动加权：卖出只结转当时的单位成本，不把卖出金额从成本里扣掉；清仓后再买入按新成交重算。</p>
+        <p className="hint">{refreshText(refreshMs, source, refreshedAt)}{combined ? "点进某一只，看各人分别持有多少。" : "点进某一只看成交。"}成本占比和占总资产按系统总资产。修正后市值是这只市值乘修正系数。单位成本按剩余股数移动加权：卖出只结转当时的单位成本，不把卖出金额从成本里扣掉；清仓后再买入按新成交重算。</p>
         <div className="table-wrap">
           <table className="board">
             <thead>
@@ -382,6 +456,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                 <SortHead label="涨跌幅" k="swing" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="持有市值" k="value" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="修正后市值" k="adjValue" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="成本占比" k="costWeight" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="占总资产" k="assetWeight" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
               </tr>
@@ -396,6 +471,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                   <td className={`num ${tone(stats.swing)}`}>{pct(stats.swing)}</td>
                   <td className={`num ${tone(stats.pnl)}`}>{money(stats.pnl)}</td>
                   <td className="num">{money(stats.value)}</td>
+                  <td className="num">{money(adjustedValue({ plan, live: stats, holders }, factor))}</td>
                   <td className="num">{pct(costWeight(plan, base))}</td>
                   <td className="num">{pct(base > 0 && stats.value != null ? stats.value / base : null)}</td>
                 </tr>
@@ -407,7 +483,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
       </Fold>
       {rows.some((row) => row.live.price != null && row.plan.view.shares > 0) ? (
         <Fold title="模拟" open={false}>
-          <PriceSim rows={rows} cash={cash} units={units} anchor={params.anchor_multiple} />
+          <PriceSim rows={rows} cash={cash} units={units} factor={factor} anchor={params.anchor_multiple} />
         </Fold>
       ) : null}
     </section>
@@ -558,7 +634,7 @@ function bookAfterTrade(open: Row[], cash: number, row: Row, lot: LotSim | undef
   return { before: bookTotals(open, cash), after: bookTotals(nextRows, cash + hit.cashDelta) };
 }
 
-function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; units: number; anchor: number }) {
+function PriceSim({ rows, cash, units, factor, anchor }: { rows: Row[]; cash: number; units: number; factor: number; anchor: number }) {
   const [shocks, setShocks] = useState<Record<string, Shock>>({});
   const [lots, setLots] = useState<Record<string, LotSim>>({});
   const open = rows.filter((row) => row.plan.view.shares > 0);
@@ -613,7 +689,10 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
           ["持仓成本", money(costOf(open)), money(afterCost), deltaOf(costOf(open), afterCost, "money")],
           ["持仓市值", money(before.value), money(after.value), deltaOf(before.value, after.value, "money")],
           ["总资产", money(before.assets), money(after.assets), deltaOf(before.assets, after.assets, "money")],
-          ["单位净值", unit(unitNav(before.assets, units)), unit(unitNav(after.assets, units)), deltaOf(unitNav(before.assets, units), unitNav(after.assets, units), "unit")],
+          ["修正后总资产", money(scaled(before.assets, factor)), money(scaled(after.assets, factor)), deltaOf(scaled(before.assets, factor), scaled(after.assets, factor), "money")],
+          ["系统单位净值", unit(unitNav(before.assets, units)), unit(unitNav(after.assets, units)), deltaOf(unitNav(before.assets, units), unitNav(after.assets, units), "unit")],
+          ["修正后净值", unit(shownNav(before.assets, units, factor)), unit(shownNav(after.assets, units, factor)), deltaOf(shownNav(before.assets, units, factor), shownNav(after.assets, units, factor), "unit")],
+          ["修正系数", coef(factor), coef(factor), "0"],
           ["仓位", pct(before.weight), pct(after.weight), deltaOf(before.weight, after.weight, "pct")],
           ["浮动盈亏", money(before.pnl), money(after.pnl), deltaOf(before.pnl, after.pnl, "money"), tone(after.pnl - before.pnl)],
           ["盈亏比例", pct(before.pnlPct), pct(after.pnlPct), deltaOf(before.pnlPct, after.pnlPct, "pct"), tone(after.pnlPct == null || before.pnlPct == null ? null : after.pnlPct - before.pnlPct)],
@@ -632,6 +711,7 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
             <col className="entry" />
             <col className="money" />
             <col className="money" />
+            <col className="money" />
             <col className="act" />
           </colgroup>
           <thead>
@@ -646,6 +726,7 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
               <th className="num">模拟价</th>
               <th className="num">模拟盈亏</th>
               <th className="num">盈亏变化</th>
+              <th className="num">修正后市值</th>
               <th></th>
             </tr>
           </thead>
@@ -675,6 +756,7 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
                   </td>
                   <td className={`num ${tone(valid ? nextRow?.live.pnl : null)}`}>{valid ? money(nextRow?.live.pnl) : "—"}</td>
                   <td className={`num ${tone(valid && row.live.pnl != null && nextRow?.live.pnl != null ? nextRow.live.pnl - row.live.pnl : null)}`}>{valid ? deltaOf(row.live.pnl, nextRow?.live.pnl, "money") : "—"}</td>
+                  <td className="num">{money(scaled(valid ? nextRow?.live.value : row.live.value, factor))}</td>
                   <td>{shock ? <button className="btn secondary" type="button" onClick={() => write(row.plan.code, "abs", "")}>清除</button> : null}</td>
                 </tr>
               );
@@ -694,6 +776,7 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
             <col className="px" />
             <col className="px" />
             <col className="money" />
+            <col className="money" />
             <col className="pct" />
             <col className="pct" />
             <col className="act" />
@@ -708,6 +791,7 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
               <th className="num">模拟股数</th>
               <th className="num">模拟成本</th>
               <th className="num">持仓成本</th>
+              <th className="num">修正后市值</th>
               <th className="num">成本占比</th>
               <th className="num">资产占比</th>
               <th></th>
@@ -723,8 +807,10 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
               const shown = item && !item.error && item.traded ? next : null;
               const alone = plan?.alone;
               const assetDelta = alone ? alone.after.assets - alone.before.assets : 0;
-              const navBefore = alone ? unitNav(alone.before.assets, units) : null;
-              const navAfter = alone ? unitNav(alone.after.assets, units) : null;
+              const adjBefore = alone ? scaled(alone.before.assets, factor) : null;
+              const adjAfter = alone ? scaled(alone.after.assets, factor) : null;
+              const navBefore = alone ? shownNav(alone.before.assets, units, factor) : null;
+              const navAfter = alone ? shownNav(alone.after.assets, units, factor) : null;
               const navDelta = navBefore == null || navAfter == null ? null : navAfter - navBefore;
               const qtyShown = lot.mode === "weight" && plan?.resolved.lot?.qty ? shockInput(Number(plan.resolved.lot.qty)) : lot.qty;
               const weightShown = lot.mode === "weight"
@@ -755,13 +841,14 @@ function PriceSim({ rows, cash, units, anchor }: { rows: Row[]; cash: number; un
                     <td className="num">{shown ? shares(shown.plan.view.shares) : "—"}</td>
                     <td className="num">{shown ? px(shown.plan.view.c) : "—"}</td>
                     <td className="num">{shown ? money(amount) : "—"}</td>
+                    <td className="num">{shown ? money(scaled(shown.live.value, factor)) : "—"}</td>
                     <td className="num">{shown ? pct(costWeight(shown.plan, afterAssets)) : "—"}</td>
                     <td className="num">{shown && shown.live.value != null && afterAssets > 0 ? pct(shown.live.value / afterAssets) : "—"}</td>
                     <td>{lots[row.plan.code] ? <button className="btn secondary" type="button" onClick={() => writeLot(row.plan.code, EMPTY_LOT)}>清除</button> : null}</td>
                   </tr>
                   {alone ? (
                     <tr key={`${row.plan.code}-impact`} className="impact">
-                      <td colSpan={11}>这笔对总盘子：仓位 {pct(alone.before.weight)} → {pct(alone.after.weight)}（{deltaOf(alone.before.weight, alone.after.weight, "pct")}），单位净值 {unit(navBefore)} → {unit(navAfter)}（{navDelta != null && Math.abs(navDelta) < 0.00005 ? "不变" : deltaOf(navBefore, navAfter, "unit")}），总资产 {Math.abs(assetDelta) < 0.005 ? "不变" : deltaOf(alone.before.assets, alone.after.assets, "money")}，现金 {deltaOf(alone.before.cash, alone.after.cash, "money")}</td>
+                      <td colSpan={12}>这笔对总盘子：仓位 {pct(alone.before.weight)} → {pct(alone.after.weight)}（{deltaOf(alone.before.weight, alone.after.weight, "pct")}），修正后净值 {unit(navBefore)} → {unit(navAfter)}（{navDelta != null && Math.abs(navDelta) < 0.00005 ? "不变" : deltaOf(navBefore, navAfter, "unit")}），总资产 {Math.abs(assetDelta) < 0.005 ? "不变" : deltaOf(alone.before.assets, alone.after.assets, "money")}，修正后总资产 {adjBefore != null && adjAfter != null && Math.abs(adjAfter - adjBefore) < 0.005 ? "不变" : deltaOf(adjBefore, adjAfter, "money")}，现金 {deltaOf(alone.before.cash, alone.after.cash, "money")}</td>
                     </tr>
                   ) : null}
                 </Fragment>
@@ -874,21 +961,22 @@ function rate(pnl: number, cost: number) {
   return cost > 0 ? pnl / cost : null;
 }
 
-function compareRow(a: Row, b: Row, key: SortKey, dir: "desc" | "asc", bookValue: number, assets: number) {
-  const left = sortValue(a, key, bookValue, assets);
-  const right = sortValue(b, key, bookValue, assets);
+function compareRow(a: Row, b: Row, key: SortKey, dir: "desc" | "asc", bookValue: number, assets: number, factor = 1) {
+  const left = sortValue(a, key, bookValue, assets, factor);
+  const right = sortValue(b, key, bookValue, assets, factor);
   if (left == null && right == null) return 0;
   if (left == null) return 1;
   if (right == null) return -1;
   return dir === "desc" ? right - left : left - right;
 }
 
-function sortValue(row: Row, key: SortKey, bookValue = 0, assets = 0) {
+function sortValue(row: Row, key: SortKey, bookValue = 0, assets = 0, factor = 1) {
   if (key === "shares") return row.plan.view.shares;
   if (key === "cost") return row.plan.view.c;
   if (key === "price") return row.live.price;
   if (key === "costWeight") return costWeight(row.plan, bookValue);
   if (key === "assetWeight") return assets > 0 && row.live.value != null ? row.live.value / assets : null;
+  if (key === "adjValue") return adjustedValue(row, factor);
   return row.live[key];
 }
 
@@ -921,6 +1009,47 @@ type BookTotals = { cash: number; value: number; assets: number; weight: number 
 
 function unitNav(assets: number, principal: number) {
   return principal > 0 ? assets / principal : null;
+}
+
+function shownNav(assets: number, units: number, factor: number) {
+  const raw = unitNav(assets, units);
+  if (raw == null) return null;
+  return raw * (factor > 0 ? factor : 1);
+}
+
+function scaled(value: number | null | undefined, factor: number) {
+  if (value == null || Number.isNaN(value)) return null;
+  return value * (factor > 0 ? factor : 1);
+}
+
+function adjustedValue(row: Row, factor: number) {
+  if (row.holders?.length) return sumKnown(row.holders.map((holder) => scaled(holder.live.value, holder.factor)));
+  return scaled(row.live.value, factor);
+}
+
+function coef(value: number | null | undefined) {
+  if (value == null || Number.isNaN(value)) return "—";
+  return value.toLocaleString("zh-CN", { minimumFractionDigits: 4, maximumFractionDigits: 6 });
+}
+
+function trimFactor(value: number) {
+  return value.toFixed(6).replace(/\.?0+$/, "");
+}
+
+function blendedFactor(entries: BookSnap[], quotes: Record<string, number>, anchor: number) {
+  let system = 0;
+  let adjusted = 0;
+  entries.forEach((entry) => {
+    const market = entry.snap.plans.reduce((sum, plan) => {
+      if (plan.view.shares <= 0) return sum;
+      return sum + (liveOf(plan, quotes[plan.code], anchor).value || 0);
+    }, 0);
+    const assets = (entry.snap.account.cash || 0) + market;
+    const factor = entry.snap.account.nav_factor > 0 ? entry.snap.account.nav_factor : 1;
+    system += assets;
+    adjusted += assets * factor;
+  });
+  return system > 0 ? adjusted / system : 1;
 }
 
 function bookTotals(rows: Row[], cash: number): BookTotals {
@@ -990,13 +1119,14 @@ function deltaOf(before: number | null | undefined, after: number | null | undef
   return sign + shares(delta);
 }
 
-function PreviewPanel({ preview, side, price, qty, name, units }: {
+function PreviewPanel({ preview, side, price, qty, name, units, factor }: {
   preview: ReturnType<typeof previewMove> | null;
   side: string;
   price: number;
   qty: number;
   name: string;
   units: number;
+  factor: number;
 }) {
   if (!preview) return <p className="hint">填好价格和数量后，这里对比现状和成交后。还不会写入账本。</p>;
   if ("error" in preview) return <p className="hint">{preview.error}</p>;
@@ -1014,6 +1144,7 @@ function PreviewPanel({ preview, side, price, qty, name, units }: {
           ["成本", px(stock.cost), px(next.cost), deltaOf(stock.cost, next.cost, "px")],
           ["现价", px(stock.live.price), px(next.live.price), deltaOf(stock.live.price, next.live.price, "px")],
           ["市值", money(stock.live.value), money(next.live.value), deltaOf(stock.live.value, next.live.value, "money"), tone(next.live.value == null || stock.live.value == null ? null : next.live.value - stock.live.value)],
+          ["修正后市值", money(scaled(stock.live.value, factor)), money(scaled(next.live.value, factor)), deltaOf(scaled(stock.live.value, factor), scaled(next.live.value, factor), "money")],
           ["盈亏", money(stock.live.pnl), money(next.live.pnl), deltaOf(stock.live.pnl, next.live.pnl, "money"), tone(next.live.pnl == null || stock.live.pnl == null ? null : next.live.pnl - (stock.live.pnl || 0))],
           ["涨跌幅", pct(stock.live.swing), pct(next.live.swing), deltaOf(stock.live.swing, next.live.swing, "pct"), tone(next.live.swing)],
         ]} />
@@ -1021,7 +1152,10 @@ function PreviewPanel({ preview, side, price, qty, name, units }: {
           ["现金", money(book.cash), money(after.cash), deltaOf(book.cash, after.cash, "money")],
           ["持仓市值", money(book.value), money(after.value), deltaOf(book.value, after.value, "money")],
           ["总资产", money(book.assets), money(after.assets), deltaOf(book.assets, after.assets, "money")],
-          ["单位净值", unit(unitNav(book.assets, units)), unit(unitNav(after.assets, units)), deltaOf(unitNav(book.assets, units), unitNav(after.assets, units), "unit")],
+          ["修正后总资产", money(scaled(book.assets, factor)), money(scaled(after.assets, factor)), deltaOf(scaled(book.assets, factor), scaled(after.assets, factor), "money")],
+          ["系统单位净值", unit(unitNav(book.assets, units)), unit(unitNav(after.assets, units)), deltaOf(unitNav(book.assets, units), unitNav(after.assets, units), "unit")],
+          ["修正后净值", unit(shownNav(book.assets, units, factor)), unit(shownNav(after.assets, units, factor)), deltaOf(shownNav(book.assets, units, factor), shownNav(after.assets, units, factor), "unit")],
+          ["修正系数", coef(factor), coef(factor), "0"],
           ["仓位", pct(book.weight), pct(after.weight), deltaOf(book.weight, after.weight, "pct")],
           ["浮动盈亏", money(book.pnl), money(after.pnl), deltaOf(book.pnl, after.pnl, "money"), tone(after.pnl - book.pnl)],
           ["盈亏比例", pct(book.pnlPct), pct(after.pnlPct), deltaOf(book.pnlPct, after.pnlPct, "pct"), tone(after.pnlPct)],
@@ -1055,7 +1189,7 @@ function Compare({ title, after, lines }: { title: string; after?: string; lines
   );
 }
 
-function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, cash, units, quotes, anchorMultiple, onDraftCode }: {
+function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, cash, units, factor, quotes, anchorMultiple, onDraftCode }: {
   gate: Gate;
   plan: Plan | null;
   owner: string;
@@ -1068,6 +1202,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   rows: Row[];
   cash: number;
   units: number;
+  factor: number;
   quotes: Record<string, number>;
   anchorMultiple: number;
   onDraftCode: (code: string) => void;
@@ -1087,6 +1222,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   const params = gate.snap.rule.params;
   const pause = view?.c == null ? null : view.c * params.p0_pause;
   const cancel = view?.c == null ? null : view.c * params.p0_cancel;
+  const bookAssets = cash + rows.reduce((sum, item) => sum + (item.live.value || 0), 0);
 
   useEffect(() => {
     if (gate.draft && !plan) gate.setDraft(null);
@@ -1190,6 +1326,9 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
             <div><div className="hint">涨跌幅</div><div className={`stat ${tone(stats.swing)}`}>{pct(stats.swing)}</div></div>
             <div><div className="hint">盈亏</div><div className={`stat ${tone(stats.pnl)}`}>{money(stats.pnl)}</div></div>
             <div><div className="hint">市值</div><div className="stat">{money(stats.value)}</div></div>
+            <div><div className="hint">修正后市值</div><div className="stat">{money(scaled(stats.value, factor))}</div><div className="hint">市值 × 修正系数</div></div>
+            <div><div className="hint">修正后总资产</div><div className="stat">{money(scaled(bookAssets, factor))}</div><div className="hint">总资产 × 修正系数</div></div>
+            <div><div className="hint">修正后净值</div><div className="stat">{unit(shownNav(bookAssets, units, factor))}</div><div className="hint">修正后总资产 / 实收资本</div></div>
           </div>
           <p className="hint">
             {plan && /^\d{6}$/.test(plan.code) ? refreshText(refreshMs, source, refreshedAt) : "这只没有行情代码，现价用上次记下的价格。"}
@@ -1228,7 +1367,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           <label>价格<input value={price} onChange={(event) => setPrice(event.target.value)} /></label>
           <label>数量<input value={qty} onChange={(event) => setQty(event.target.value)} /></label>
         </div>
-        <PreviewPanel preview={preview} side={side === "sell" ? "卖出" : "买入"} price={tradePrice} qty={tradeQty} name={name || plan?.code || code} units={units} />
+        <PreviewPanel preview={preview} side={side === "sell" ? "卖出" : "买入"} price={tradePrice} qty={tradeQty} name={name || plan?.code || code} units={units} factor={factor} />
         <div className="row">
           <button className="btn secondary" type="button" onClick={async () => {
             if (!code.trim()) return;
@@ -1585,7 +1724,7 @@ function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
       if (plan.view.shares <= 0) return;
       const stats = liveOf(plan, quotes[plan.code], entry.snap.rule.params.anchor_multiple);
       parts.push({ plan, live: stats });
-      const holder: Holder = { username: entry.person.username, ownerId: entry.person.id, planId: plan.id, plan, live: stats };
+      const holder: Holder = { username: entry.person.username, ownerId: entry.person.id, planId: plan.id, factor: entry.snap.account.nav_factor > 0 ? entry.snap.account.nav_factor : 1, plan, live: stats };
       byCode.set(plan.code, [...(byCode.get(plan.code) || []), holder]);
     });
   });
@@ -1641,6 +1780,7 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
               <th className="num">涨跌幅</th>
               <th className="num">盈亏</th>
               <th className="num">市值</th>
+              <th className="num">修正后市值</th>
               <th></th>
             </tr>
           </thead>
@@ -1654,6 +1794,7 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
                 <td className={`num ${tone(holder.live.swing)}`}>{pct(holder.live.swing)}</td>
                 <td className={`num ${tone(holder.live.pnl)}`}>{money(holder.live.pnl)}</td>
                 <td className="num">{money(holder.live.value)}</td>
+                <td className="num">{money(scaled(holder.live.value, holder.factor))}</td>
                 <td><button className="btn secondary" type="button" onClick={() => onOpen(holder.ownerId, holder.planId)}>打开</button></td>
               </tr>
             ))}

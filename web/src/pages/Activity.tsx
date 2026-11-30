@@ -17,7 +17,7 @@ type Item = {
 };
 
 const OPERATIONS = ["记入", "修改", "撤回"];
-const SUBJECTS = ["买入单只股票", "卖出单只股票", "修改单只股票", "出资", "撤资", "分红送转"];
+const SUBJECTS = ["买入单只股票", "卖出单只股票", "修改单只股票", "出资", "撤资", "分红送转", "修正净值"];
 
 export function ActivityPage({ gate }: { gate: Gate }) {
   const [items, setItems] = useState<Item[]>([]);

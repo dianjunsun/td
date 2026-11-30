@@ -192,6 +192,14 @@ class QuotesIn(BaseModel):
     codes: list[str] = Field(default_factory=list)
 
 
+class NavReportIn(BaseModel):
+    reported_nav: float = 0
+    system_nav: float = 0
+    nav_factor: float = 0
+    clear: bool = False
+    owner_id: str = ""
+
+
 class CapitalIn(BaseModel):
     contributor: str
     occurred_at: str
@@ -560,6 +568,11 @@ def create_app() -> FastAPI:
     def withdraw_dividend(request: Request, action_id: int, owner_id: str = ""):
         user, service = open_book(request, owner_id)
         return service.withdraw_dividend(action_id, actor=(user.id, user.username))
+
+    @app.post("/api/account/nav-report")
+    def nav_report(request: Request, body: NavReportIn):
+        user, service = open_book(request, body.owner_id)
+        return service.set_nav_report(body.model_dump(), actor=(user.id, user.username))
 
     @app.get("/api/capital")
     def capital(request: Request, owner_id: str = ""):
