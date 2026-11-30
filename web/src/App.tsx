@@ -171,7 +171,7 @@ export function App() {
         {gate && tab === "cash" ? <CashPage gate={gate} /> : null}
         {gate && tab === "rules" ? <RulesPage gate={gate} /> : null}
         {gate && tab === "activity" ? <ActivityPage gate={gate} /> : null}
-        {gate && tab === "account" ? <AccountPage gate={gate} onUser={setUser} /> : null}
+        {gate && tab === "account" ? <AccountPage gate={gate} onUser={setUser} onSignedOut={signOut} /> : null}
         {snap ? <p className="foot">{snap.disclaimer}</p> : null}
       </main>
       <nav className="tabbar" aria-label="页面">

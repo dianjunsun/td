@@ -211,6 +211,7 @@ class Service:
     def snapshot(self, as_of: date | None = None) -> dict:
         day = as_of or today_sh()
         with self.db.session() as conn:
+            self._unify_plans(conn)
             bundle = self._bundle(conn, day)
             weekly = [
                 dict(row)
@@ -497,6 +498,26 @@ class Service:
             conn.execute("UPDATE account SET cash = ? WHERE id = 1", (store_decimal(cash),))
             return {"id": cursor.lastrowid}
 
+    def _unify_plans(self, conn, instrument_id: int | None = None) -> None:
+        """同一只股票只留最早的一笔仓位，把后来拆出去的成交和现价并回去。"""
+        sql = "SELECT id, instrument_id FROM plans"
+        params: tuple = ()
+        if instrument_id is not None:
+            sql += " WHERE instrument_id = ?"
+            params = (instrument_id,)
+        sql += " ORDER BY id"
+        grouped: dict[int, list[int]] = {}
+        for row in conn.execute(sql, params):
+            grouped.setdefault(row["instrument_id"], []).append(row["id"])
+        for ids in grouped.values():
+            if len(ids) < 2:
+                continue
+            keep, *extras = ids
+            for extra in extras:
+                conn.execute("UPDATE fills SET plan_id = ? WHERE plan_id = ?", (keep, extra))
+                conn.execute("UPDATE marks SET plan_id = ? WHERE plan_id = ?", (keep, extra))
+                conn.execute("DELETE FROM plans WHERE id = ?", (extra,))
+
     def record_position(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
         """记仓位：股票类型、成交价格和数量，或只更新现价。不走计划、闸门和冷静期。"""
         code = position_code(data.get("code") or "")
@@ -553,15 +574,18 @@ class Service:
                 )
             if action == "type":
                 return {"instrument_id": instrument["id"]}
+            self._unify_plans(conn, instrument["id"])
             bundle = self._bundle(conn, day)
-            held = [
+            matched = [
                 (plan, view)
                 for plan, inst, view in bundle["built"]
-                if inst["id"] == instrument["id"] and view.shares > 0
+                if inst["id"] == instrument["id"]
             ]
-            plan = held[-1][0] if held else None
-            view = held[-1][1] if held else None
-            if action == "price" and plan is None:
+            held = [item for item in matched if item[1].shares > 0]
+            chosen = held[-1] if held else (matched[-1] if matched else None)
+            plan = chosen[0] if chosen else None
+            view = chosen[1] if chosen else None
+            if action == "price" and (view is None or view.shares <= 0):
                 raise ServiceError("还没有持仓，不能记现价")
             if action == "trade" and side == "sell":
                 if view is None or shares > view.shares + Decimal("0.01"):

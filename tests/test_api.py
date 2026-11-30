@@ -225,6 +225,103 @@ def test_position_book_keeps_cost_price_and_size(client):
     assert "超过持仓" in too_many.json()["detail"]
 
 
+def test_rebuy_after_flat_stays_on_the_same_position(client):
+    first = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 10,
+        "shares": 100,
+    })
+    assert first.status_code == 200, first.text
+    sold = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "sell",
+        "trade_date": "2026-11-25",
+        "price": 12,
+        "shares": 100,
+    })
+    assert sold.status_code == 200, sold.text
+    again = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-26",
+        "price": 20,
+        "shares": 100,
+    })
+    assert again.status_code == 200, again.text
+    assert again.json()["plan_id"] == first.json()["plan_id"]
+    snapshot = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()
+    plans = [item for item in snapshot["plans"] if item["code"] == "600519"]
+    assert len(plans) == 1
+    assert plans[0]["view"]["shares"] == 100
+    assert plans[0]["view"]["c"] == pytest.approx(15)
+    assert [(row["side"], row["price"], row["shares"]) for row in plans[0]["fills"]] == [
+        ("buy", 10, 100),
+        ("sell", 12, 100),
+        ("buy", 20, 100),
+    ]
+
+
+def test_already_split_plans_collapse_when_the_book_is_read(client, tmp_path):
+    import sqlite3
+
+    opened = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 10,
+        "shares": 100,
+    })
+    assert opened.status_code == 200, opened.text
+    plan_id = opened.json()["plan_id"]
+    db = sqlite3.connect(tmp_path / "users" / "1.db")
+    db.execute(
+        """
+        INSERT INTO plans (
+          instrument_id, thesis, catalyst, risks_json, invalidation, horizon,
+          regime_snapshot, w_approved, w_max, entry_days, reference_price,
+          liquidity_ok, industry_ok, fundamental_ok, new_fact, created_at
+        )
+        SELECT instrument_id, thesis, catalyst, risks_json, invalidation, horizon,
+               regime_snapshot, w_approved, w_max, entry_days, reference_price,
+               liquidity_ok, industry_ok, fundamental_ok, new_fact, created_at
+        FROM plans WHERE id = ?
+        """,
+        (plan_id,),
+    )
+    extra = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+    db.execute(
+        """
+        INSERT INTO fills (
+          plan_id, side, trade_date, session, price, shares, amount, vwap, reason,
+          slippage, off_rule, off_rule_reason, note, created_at
+        ) VALUES (?, 'buy', '2026-11-26', 'am', '20', '40', '800', NULL, 'entry', NULL, 0, '', '', '2026-11-26T00:00:00')
+        """,
+        (extra,),
+    )
+    db.commit()
+    db.close()
+    snapshot = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()
+    plans = [item for item in snapshot["plans"] if item["code"] == "600519"]
+    assert len(plans) == 1
+    assert plans[0]["id"] == plan_id
+    assert plans[0]["view"]["shares"] == 140
+    assert plans[0]["view"]["c"] == pytest.approx(12.8571, abs=0.0001)
+
+
 def test_fill_edits_stay_with_the_owner_unless_admin(client):
     opened = client.post("/api/positions", json={
         "code": "600519",
@@ -448,3 +545,53 @@ def test_rule_version_changes_sizing_and_can_return_to_v2(client):
     listed = client.get("/api/rules").json()
     assert [item["name"] for item in listed["versions"]] == ["V2.0", "更紧的大盘上限"]
     assert listed["versions"][0]["active"] is True
+
+
+def test_only_admin_can_backup_and_restore(client, monkeypatch):
+    key = "td-backups/20261130T010000000000+0800.tar.gz"
+    calls = {}
+
+    def fake_list():
+        return [key]
+
+    def fake_backup():
+        calls["backup"] = True
+        return {
+            "key": "td-backups/20261130T120000000000+0800.tar.gz",
+            "created_at": "2026-11-30T12:00:00+08:00",
+            "files": 1,
+            "redis_keys": 2,
+            "removed": [],
+        }
+
+    def fake_restore(chosen="", file="", latest=False, force=False):
+        calls["restore"] = (chosen, force)
+        return {"created_at": "2026-11-30T01:00:00+08:00", "files": ["a"], "redis_keys": 3, "saved": ["old"], "key": chosen}
+
+    monkeypatch.setattr("td_api.backup.list_from_env", fake_list)
+    monkeypatch.setattr("td_api.backup.backup_from_env", fake_backup)
+    monkeypatch.setattr("td_api.backup.restore_from_env", fake_restore)
+
+    other = client.raw.post("/api/auth/register", json={"username": "backupother", "password": "secret2"})
+    assert other.status_code == 200, other.text
+    headers = {"Authorization": f"Bearer {other.json()['token']}"}
+    denied = client.raw.get("/api/backups", headers=headers)
+    assert denied.status_code == 403
+    denied_run = client.raw.post("/api/backups", headers=headers)
+    assert denied_run.status_code == 403
+
+    listed = client.get("/api/backups")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["keys"] == [key]
+    made = client.post("/api/backups")
+    assert made.status_code == 200, made.text
+    assert calls["backup"] is True
+    assert client.get("/api/backups").json()["last_key"].endswith("120000000000+0800.tar.gz")
+    missing = client.post("/api/backups/restore", json={"key": "td-backups/missing.tar.gz"})
+    assert missing.status_code == 400
+    assert "找不到" in missing.json()["detail"]
+    assert "restore" not in calls
+    restored = client.post("/api/backups/restore", json={"key": key})
+    assert restored.status_code == 200, restored.text
+    assert calls["restore"] == (key, True)
+    assert restored.json()["files"] == 1

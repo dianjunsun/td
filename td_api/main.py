@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from td_api import backup as backup_mod
 from td_api.auth import AuthError, AuthStore
 from td_api.books import Books
 from td_api.service import Service, ServiceError, parse_day, position_code
@@ -88,6 +89,10 @@ class FlagIn(BaseModel):
     up_review_ok: bool | None = None
     industry_ok: bool | None = None
     fundamental_ok: bool | None = None
+
+
+class BackupRestoreIn(BaseModel):
+    key: str
 
 
 class NoteIn(BaseModel):
@@ -273,6 +278,10 @@ def create_app() -> FastAPI:
     async def _quote_error(_request: Request, exc: QuoteError):
         return JSONResponse(status_code=400, content={"detail": exc.message})
 
+    @app.exception_handler(backup_mod.BackupError)
+    async def _backup_error(_request: Request, exc: backup_mod.BackupError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
     def current_user(request: Request):
         header = request.headers.get("authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
@@ -358,6 +367,58 @@ def create_app() -> FastAPI:
         if updated is None:
             raise AuthError("找不到这个用户", 404)
         return {"id": updated.id, "username": updated.username, "admin": updated.admin}
+
+    def require_admin(request: Request):
+        user = current_user(request)
+        if not user.admin:
+            raise AuthError("只有管理员可以备份和恢复", 403)
+        return user
+
+    def backup_status(request: Request) -> dict:
+        status = getattr(request.app.state, "backup", None) or {}
+        return {
+            "enabled": bool(status.get("enabled")),
+            "interval": int(status.get("interval") or 0),
+            "last_at": status.get("last_at") or "",
+            "last_key": status.get("last_key") or "",
+            "last_error": status.get("last_error") or "",
+        }
+
+    @app.get("/api/backups")
+    def list_backups(request: Request):
+        require_admin(request)
+        keys = list(reversed(backup_mod.list_from_env()))
+        return {**backup_status(request), "keys": keys}
+
+    @app.post("/api/backups")
+    def run_backup(request: Request):
+        require_admin(request)
+        try:
+            result = backup_mod.backup_from_env()
+        except backup_mod.BackupError as exc:
+            request.app.state.backup["last_error"] = str(exc)
+            raise
+        request.app.state.backup["last_at"] = result["created_at"]
+        request.app.state.backup["last_key"] = result["key"]
+        request.app.state.backup["last_error"] = ""
+        return result
+
+    @app.post("/api/backups/restore")
+    def restore_backup(request: Request, body: BackupRestoreIn):
+        require_admin(request)
+        key = body.key.strip()
+        known = backup_mod.list_from_env()
+        if key not in known:
+            raise backup_mod.BackupError("找不到这份备份")
+        result = backup_mod.restore_from_env(key, force=True)
+        request.app.state.books.reset()
+        return {
+            "key": key,
+            "created_at": result.get("created_at") or "",
+            "files": len(result.get("files") or []),
+            "redis_keys": result.get("redis_keys") or 0,
+            "saved": len(result.get("saved") or []),
+        }
 
     @app.get("/api/quote-sources")
     def quote_sources(request: Request):
@@ -569,7 +630,7 @@ def create_app() -> FastAPI:
     def index():
         page = DIST / "index.html"
         if page.exists():
-            return FileResponse(page)
+            return FileResponse(page, headers={"Cache-Control": "no-cache"})
         return HTMLResponse("<p>前端还没构建。在 web 目录执行 npm install 和 npm run build。</p>")
 
     assets = DIST / "assets"

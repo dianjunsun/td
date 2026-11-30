@@ -215,7 +215,7 @@ cd web && npm install && npm run build && cd ..
 sudo systemctl restart td
 ```
 
-改过前端之后要重启。否则旧进程可能还没挂上新的静态文件。`pip install -e .` 会把 `oss2` 一起装上。
+`git pull` 只更新源码。页面用的是 `web/dist`，这个目录不在仓库里，所以只拉代码、不构建，打开的还是上次构建的页面。构建后要重启，浏览器再强制刷新一次。`pip install -e .` 会把 `oss2` 一起装上。
 
 ## 8. 备份、迁移和恢复
 
@@ -270,6 +270,8 @@ cd /opt/td
 sudo systemctl restart td
 ```
 
+管理员登录后，也可以在「账号」页里立即备份，或从列表里恢复某一份。恢复会覆盖当前所有账本和登录，覆盖前的文件留在 `.before-restore`，完成后要重新登录。
+
 立刻打一份、或查看 OSS 上已有的包：
 
 ```bash
@@ -321,6 +323,7 @@ sudo systemctl start td
 
 - 页面打不开：`sudo systemctl status td nginx`，以及安全组是否放了 80/443
 - 打开是「前端还没构建」：在 `/opt/td/web` 执行 `npm run build`，再 `sudo systemctl restart td`
+- 拉完代码页面还是旧的：`web/dist` 不在仓库里。在 `/opt/td` 执行 `cd web && npm install && npm run build && cd ..`，再 `sudo systemctl restart td`，浏览器强制刷新
 - 注册或登录失败：`redis-cli ping`，以及 `journalctl -u td -n 50 --no-pager` 里有没有「连不上 Redis」
 - 行情失败、仓位现价不更新：在服务器上 `curl -I http://push2.eastmoney.com` 和 `curl -I https://hq.sinajs.cn`。超时就是这台机器出不去，或行情源暂时不可用。换源不会自动发生，页面上选的源失败就直接报错
 - 出现 `Remote end closed connection without response`：多半是用公网 IP 访问了 HTTPS，而 Nginx 没有 `default_server`。按上面的默认站点配好后，裸 IP 会返回 403，域名访问保持 200。先看 `sudo tail -50 /var/log/nginx/error.log`，再用 `sudo nginx -T` 确认 443 上既有 `tdsite.cn` / `www.tdsite.cn`，也有 `default_server`。不要用 `return 444`

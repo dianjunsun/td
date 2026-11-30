@@ -4,7 +4,20 @@ import { api, setAuth, authToken } from "../api";
 
 type Person = { id: string; username: string; admin: boolean };
 
-export function AccountPage({ gate, onUser }: { gate: Gate; onUser: (username: string) => void }) {
+type BackupList = {
+  enabled: boolean;
+  interval: number;
+  last_at: string;
+  last_key: string;
+  last_error: string;
+  keys: string[];
+};
+
+export function AccountPage({ gate, onUser, onSignedOut }: {
+  gate: Gate;
+  onUser: (username: string) => void;
+  onSignedOut: (message: string) => void;
+}) {
   const [me, setMe] = useState<Person | null>(null);
   const [people, setPeople] = useState<Person[]>([]);
   const [username, setUsername] = useState("");
@@ -16,12 +29,17 @@ export function AccountPage({ gate, onUser }: { gate: Gate; onUser: (username: s
   const [savingPassword, setSavingPassword] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, { username: string; password: string }>>({});
   const [busy, setBusy] = useState("");
+  const [backups, setBackups] = useState<BackupList | null>(null);
+  const [backupNote, setBackupNote] = useState("");
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoring, setRestoring] = useState("");
 
   async function load() {
     const current = await api<Person>("/api/auth/me");
     setMe(current);
     setUsername(current.username);
     if (!current.admin) return;
+    await loadBackups();
     const rows = await api<Person[]>("/api/users");
     setPeople(rows);
     setDrafts(Object.fromEntries(rows.map((item) => [item.id, { username: item.username, password: "" }])));
@@ -78,6 +96,45 @@ export function AccountPage({ gate, onUser }: { gate: Gate; onUser: (username: s
       gate.report(error);
     } finally {
       setSavingPassword(false);
+    }
+  }
+
+  async function loadBackups() {
+    try {
+      setBackups(await api<BackupList>("/api/backups"));
+      setBackupNote("");
+    } catch (error) {
+      setBackups(null);
+      setBackupNote(error instanceof Error ? error.message : "备份列表没有读到");
+    }
+  }
+
+  async function backupNow() {
+    setBackingUp(true);
+    try {
+      const result = await api<{ key: string; removed: string[] }>("/api/backups", { method: "POST" });
+      const removed = result.removed?.length ? `，并删掉更早的 ${result.removed.length} 份` : "";
+      gate.report("");
+      await loadBackups();
+      setBackupNote(`已备份 ${backupLabel(result.key)}${removed}`);
+    } catch (error) {
+      gate.report(error);
+    } finally {
+      setBackingUp(false);
+    }
+  }
+
+  async function restore(key: string) {
+    const label = backupLabel(key);
+    const ok = window.confirm(`恢复 ${label} 会覆盖所有人现在的账本和登录。覆盖前的文件留在服务器的 .before-restore。完成后需要重新登录。`);
+    if (!ok) return;
+    setRestoring(key);
+    try {
+      await api("/api/backups/restore", { method: "POST", body: JSON.stringify({ key }) });
+      onSignedOut("已按这份备份恢复。登录状态换成了备份里的账号，请重新登录。");
+    } catch (error) {
+      gate.report(error);
+      setRestoring("");
     }
   }
 
@@ -178,6 +235,57 @@ export function AccountPage({ gate, onUser }: { gate: Gate; onUser: (username: s
           </div>
         </section>
       ) : null}
+      {me?.admin ? (
+        <section className="card stack">
+          <h2>备份与恢复</h2>
+          <p className="hint">备份包含所有人的账本和登录，上传到 OSS。立即备份后，超过保留份数的更早备份会被删掉。恢复会覆盖现在的数据。</p>
+          {backups ? (
+            <p className="hint">
+              {intervalText(backups.enabled, backups.interval)}
+              {backups.last_at ? ` 最近成功：${backups.last_at}` : " 还没有成功过。"}
+              {backups.last_error ? ` 上次失败：${backups.last_error}` : ""}
+            </p>
+          ) : null}
+          {backupNote ? <p className="hint">{backupNote}</p> : null}
+          <button className="btn" type="button" disabled={backingUp} onClick={backupNow}>{backingUp ? "备份中…" : "立即备份"}</button>
+          {backups && backups.keys.length ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>备份时间</th><th>对象</th><th></th></tr>
+                </thead>
+                <tbody>
+                  {backups.keys.map((key) => (
+                    <tr key={key}>
+                      <td>{backupLabel(key)}</td>
+                      <td className="hint">{key}</td>
+                      <td>
+                        <button className="btn sell" type="button" disabled={restoring === key} onClick={() => restore(key)}>
+                          {restoring === key ? "恢复中…" : "恢复"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : backups ? <p className="hint">OSS 上还没有备份。</p> : null}
+        </section>
+      ) : null}
     </div>
   );
+}
+
+function backupLabel(key: string) {
+  const name = key.split("/").pop() || key;
+  const match = name.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/);
+  if (!match) return name.replace(/\.tar\.gz$/, "");
+  return `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}`;
+}
+
+function intervalText(enabled: boolean, seconds: number) {
+  if (!enabled || seconds <= 0) return "自动备份没开。";
+  if (seconds % 86400 === 0) return `自动备份每 ${seconds / 86400} 天一次。`;
+  if (seconds % 3600 === 0) return `自动备份每 ${seconds / 3600} 小时一次。`;
+  return `自动备份每 ${seconds} 秒一次。`;
 }

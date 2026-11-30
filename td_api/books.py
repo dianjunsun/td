@@ -17,6 +17,10 @@ class Books:
         self._services: dict[str, Service] = {}
         self._lock = threading.Lock()
 
+    def reset(self) -> None:
+        with self._lock:
+            self._services.clear()
+
     def service_for(self, user_id: str) -> Service:
         with self._lock:
             service = self._services.get(user_id)
