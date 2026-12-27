@@ -6,11 +6,18 @@ import type { CorpAction, Fill, Listing, Plan, RuleParams, Snapshot } from "../t
 
 const REFRESH = [3000, 5000, 15000, 30000, 60000, 0] as const;
 const NAME_CACHE = "td-symbol-names";
+const HISTORY_SHOW = "td-show-history";
+const HISTORY_PERIOD = "td-history-period";
+const HISTORY_FROM = "td-history-from";
+const HISTORY_TO = "td-history-to";
+const PERIODS = ["all", "30", "90", "year", "custom"] as const;
+type HistoryPeriod = typeof PERIODS[number];
 
 type Live = {
   price: number | null;
   value: number | null;
   pnl: number | null;
+  histPnl: number | null;
   swing: number | null;
   drawdown: number | null;
 };
@@ -26,13 +33,17 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const [foreigns, setForeigns] = useState<BookSnap[]>([]);
   const combined = owner === ALL;
   const snap = combined || !owner ? (combined ? null : gate.snap) : foreign;
-  const plans = [...(snap?.plans || [])].sort((a, b) => Number(b.view.shares > 0) - Number(a.view.shares > 0));
+  const plans = [...(snap?.plans || [])].filter(hasTrades).sort((a, b) => Number(b.view.shares > 0) - Number(a.view.shares > 0));
   const [selected, setSelected] = useState<number | "new" | `c:${string}` | null>(gate.draft ? "new" : "new");
   const [live, setLive] = useState<Record<string, number>>({});
   const [refreshedAt, setRefreshedAt] = useState("");
   const [pulling, setPulling] = useState(false);
   const [refreshMs, setRefreshMs] = useState(storedRefresh);
   const [draftCode, setDraftCode] = useState("");
+  const [showHistory, setShowHistory] = useState(storedShowHistory);
+  const [historyPeriod, setHistoryPeriod] = useState<HistoryPeriod>(storedHistoryPeriod);
+  const [historyFrom, setHistoryFrom] = useState(() => localStorage.getItem(HISTORY_FROM) || "");
+  const [historyTo, setHistoryTo] = useState(() => localStorage.getItem(HISTORY_TO) || "");
   const plan = typeof selected === "number" ? plans.find((item) => item.id === selected) || null : null;
 
   useEffect(() => {
@@ -68,7 +79,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
     return () => { stopped = true; };
   }, [owner, people, gate.asOf, gate.snap]);
 
-  const quotePlans = combined ? foreigns.flatMap((item) => item.snap.plans) : plans;
+  const quotePlans = combined ? foreigns.flatMap((item) => item.snap.plans.filter(hasTrades)) : plans;
   const draftQuote = /^\d{6}$/.test(positionCode(draftCode)) ? positionCode(draftCode) : "";
   const heldCodes = [...new Set([
     ...quotePlans.filter((item) => /^\d{6}$/.test(item.code) && (!combined || item.view.shares > 0)).map((item) => item.code),
@@ -134,6 +145,26 @@ export function PositionsPage({ gate }: { gate: Gate }) {
     setRefreshMs(next);
   }
 
+  function chooseShowHistory(next: boolean) {
+    localStorage.setItem(HISTORY_SHOW, next ? "1" : "0");
+    setShowHistory(next);
+  }
+
+  function chooseHistoryPeriod(next: HistoryPeriod) {
+    localStorage.setItem(HISTORY_PERIOD, next);
+    setHistoryPeriod(next);
+  }
+
+  function chooseHistoryFrom(next: string) {
+    localStorage.setItem(HISTORY_FROM, next);
+    setHistoryFrom(next);
+  }
+
+  function chooseHistoryTo(next: string) {
+    localStorage.setItem(HISTORY_TO, next);
+    setHistoryTo(next);
+  }
+
   const [reporting, setReporting] = useState(false);
   async function saveReport(reported: number, systemNav: number, clear = false, navFactor = 0) {
     setReporting(true);
@@ -166,10 +197,32 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const sourceLabel = gate.quoteSources.find((item) => item.id === gate.quoteSource)?.label || "";
   const params = (combined ? gate.snap : snap)?.rule.params ?? gate.snap.rule.params;
   const open = plans.filter((item) => item.view.shares > 0);
-  const closed = plans.filter((item) => item.view.shares <= 0 && item.fills.length > 0);
+  const closed = plans.filter((item) => item.view.shares <= 0);
+  const period = historyWindow(historyPeriod, gate.asOf, historyFrom, historyTo);
+  const showClosed = (item: Plan) => showHistory && inHistoryWindow(item, period);
+  const listedPlans = plans.filter((item) => item.view.shares > 0 || showClosed(item));
+  useEffect(() => {
+    if (typeof selected !== "number") return;
+    const current = plans.find((item) => item.id === selected);
+    if (current && current.view.shares <= 0 && !showClosed(current)) setSelected("new");
+  }, [selected, plans, showHistory, historyPeriod, historyFrom, historyTo, gate.asOf]);
   const merged = combined ? mergeBooks(foreigns, live) : null;
-  const rows = merged ? merged.rows : open.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
-  const closedRows = combined ? [] : closed.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
+  const bookPlans = combined ? foreigns.flatMap((item) => item.snap.plans.filter(hasTrades)) : plans;
+  const rows = merged
+    ? merged.rows.map((row) => ({ ...row, live: { ...row.live, histPnl: combinedHistoryPnl(row.plan.code, foreigns, live) } }))
+    : open.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple) }));
+  const allClosedRows: Row[] = combined
+    ? foreigns.flatMap((entry) => entry.snap.plans.filter((item) => hasTrades(item) && item.view.shares <= 0).map((item) => ({
+      plan: item,
+      live: withHistory(item, entry.snap.plans, live, entry.snap.rule.params.anchor_multiple),
+      owner: entry.person.username,
+      ownerId: entry.person.id,
+    })))
+    : closed.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple) }));
+  const closedRows = allClosedRows.filter((row) => showClosed(row.plan));
+  const historyPnl = combined
+    ? sumKnown([...new Set(bookPlans.map((item) => item.code))].map((code) => combinedHistoryPnl(code, foreigns, live)))
+    : bookHistoryPnl(plans, live, params.anchor_multiple);
   const alerts = pnlAlerts(rows);
   const combinedCode = typeof selected === "string" && selected.startsWith("c:") ? selected.slice(2) : "";
   const combinedRow = merged?.rows.find((row) => row.plan.code === combinedCode) || null;
@@ -203,7 +256,9 @@ export function PositionsPage({ gate }: { gate: Gate }) {
         admin={gate.admin}
         emptyHint={combined && !foreigns.length ? "正在汇总各账本…" : undefined}
         closed={closedRows}
-        realized={closedRows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0) + rows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0)}
+        periodHint={period.start || period.end ? `当前显示 ${period.start || "最早"} 至 ${period.end || "现在"}。` : ""}
+        realized={allClosedRows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0) + rows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0)}
+        historyPnl={historyPnl}
         activeCode={activeCode}
         onRefresh={chooseRefresh}
         onUpdate={updateNow}
@@ -215,6 +270,14 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           const row = rows.find((item) => item.plan.id === id);
           if (combined && row) setSelected(`c:${row.plan.code}`);
           else setSelected(id);
+        }}
+        onOpenClosed={(row) => {
+          if (combined && row.ownerId) {
+            setOwner(row.ownerId);
+            setSelected(row.plan.id);
+            return;
+          }
+          setSelected(row.plan.id);
         }}
       />
       <div className={`book${showForm || combinedRow || (owner && !foreign && typeof selected === "number") ? "" : " solo"}`}>
@@ -230,9 +293,34 @@ export function PositionsPage({ gate }: { gate: Gate }) {
             </select>
           </label>
         ) : null}
+        <div className="filters">
+          <label>历史持仓
+            <select value={showHistory ? "1" : "0"} onChange={(event) => chooseShowHistory(event.target.value === "1")}>
+              <option value="1">显示</option>
+              <option value="0">不显示</option>
+            </select>
+          </label>
+          <label>显示周期
+            <select value={historyPeriod} disabled={!showHistory} onChange={(event) => chooseHistoryPeriod(event.target.value as HistoryPeriod)}>
+              <option value="all">全部</option>
+              <option value="30">近30天</option>
+              <option value="90">近90天</option>
+              <option value="year">今年</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          {showHistory && historyPeriod === "custom" ? (
+            <>
+              <label>从<input type="date" value={historyFrom} onChange={(event) => chooseHistoryFrom(event.target.value)} /></label>
+              <label>到<input type="date" value={historyTo} onChange={(event) => chooseHistoryTo(event.target.value)} /></label>
+            </>
+          ) : null}
+        </div>
+        <p className="hint">历史持仓是已经清仓的仓位。显示周期按建仓到清仓是否落在这段时间。当前还拿着的股票一直显示。资金盘里的历史盈亏仍按全部买卖计算。</p>
         <div className="pick-list">
         {combined ? null : <button className={`pick ${selected === "new" || selected == null ? "active" : ""}`} onClick={() => setSelected("new")}>记新仓位</button>}
-        {merged ? merged.rows.map((row) => {
+        {merged ? <>
+          {merged.rows.map((row) => {
           const item = row.plan;
           const stats = row.live;
           const key = `c:${item.code}` as const;
@@ -250,12 +338,30 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
                 <span><span>修正后市值</span><b>{money(adjustedValue(row, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
-                <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
+                <span><span>持仓盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
+                <span><span>历史盈亏</span><b className={tone(stats.histPnl)}>{money(stats.histPnl)}</b></span>
               </span>
             </button>
           );
-        }) : plans.map((item) => {
-          const stats = liveOf(item, live[item.code], params.anchor_multiple);
+        })}
+          {closedRows.map((row) => (
+            <button key={`${row.ownerId}-${row.plan.id}`} className="pick" onClick={() => { if (row.ownerId) { setOwner(row.ownerId); setSelected(row.plan.id); } }}>
+              <span className="pick-head">
+                <strong>{row.plan.code}</strong>
+                <span>{row.plan.name}</span>
+              </span>
+              <span className="hint">{lotLabel(row.plan)}{row.owner ? ` · ${row.owner}` : ""}</span>
+              <span className="pick-facts">
+                <span><span>建仓</span><b>{openedOn(row.plan) || "—"}</b></span>
+                <span><span>清仓</span><b>{closedOn(row.plan) || "—"}</b></span>
+                <span><span>账本</span><b>{row.owner || "—"}</b></span>
+                <span><span>持仓盈亏</span><b>{money(0)}</b></span>
+                <span><span>历史盈亏</span><b className={tone(row.live.histPnl)}>{money(row.live.histPnl)}</b></span>
+              </span>
+            </button>
+          ))}
+        </> : listedPlans.map((item) => {
+          const stats = withHistory(item, plans, live, params.anchor_multiple);
           return (
             <button key={item.id} className={`pick ${plan?.id === item.id ? "active" : ""}`} onClick={() => setSelected(item.id)}>
               <span className="pick-head">
@@ -264,13 +370,16 @@ export function PositionsPage({ gate }: { gate: Gate }) {
               </span>
               <span className="hint">{lotLabel(item)}</span>
               <span className="pick-facts">
+                <span><span>建仓</span><b>{openedOn(item) || "—"}</b></span>
+                {item.view.shares <= 0 ? <span><span>清仓</span><b>{closedOn(item) || "—"}</b></span> : null}
                 <span><span>股数</span><b>{shares(item.view.shares)}</b></span>
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
                 <span><span>修正后市值</span><b>{money(scaled(stats.value, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
-                <span><span>盈亏</span><b className={tone(stats.pnl)}>{money(stats.pnl)}</b></span>
+                <span><span>持仓盈亏</span><b className={tone(item.view.shares > 0 ? stats.pnl : 0)}>{money(item.view.shares > 0 ? stats.pnl : 0)}</b></span>
+                <span><span>历史盈亏</span><b className={tone(stats.histPnl)}>{money(stats.histPnl)}</b></span>
               </span>
             </button>
           );
@@ -294,6 +403,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           source={sourceLabel}
           onRefresh={chooseRefresh}
           rows={rows}
+          plans={plans}
           cash={account?.cash ?? 0}
           units={account?.units ?? account?.principal ?? 0}
           factor={account?.nav_factor && account.nav_factor > 0 ? account.nav_factor : 1}
@@ -315,14 +425,16 @@ type Holder = {
   live: Live;
   factor: number;
 };
-type Row = { plan: Plan; live: Live; holders?: Holder[] };
-type SortKey = "value" | "adjValue" | "pnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
+type Row = { plan: Plan; live: Live; holders?: Holder[]; owner?: string; ownerId?: string };
+type SortKey = "value" | "adjValue" | "pnl" | "histPnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
 
-function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, closed, realized, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen }: {
+function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, closed, periodHint, realized, historyPnl, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen, onOpenClosed }: {
   rows: Row[];
   parts?: Row[];
   closed?: Row[];
+  periodHint?: string;
   realized?: number;
+  historyPnl?: number | null;
   account: Snapshot["account"] | null;
   params: RuleParams;
   refreshMs: number;
@@ -342,6 +454,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
   onClear?: () => Promise<void>;
   reporting?: boolean;
   onOpen: (id: number) => void;
+  onOpenClosed: (row: Row) => void;
 }) {
   const [sortKey, setSortKey] = useState<SortKey>("value");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
@@ -407,7 +520,8 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
         </div>
         <div><div className="hint">持仓市值</div><div className="stat">{money(value)}</div><div className="hint">{rows.length} 只</div></div>
         <div><div className="hint">仓位</div><div className="stat">{pct(base > 0 ? value / base : null)}</div><div className="hint">{regimeNote || `上限 ${pct(account?.regime_cap)}`}</div></div>
-        <div><div className="hint">浮动盈亏</div><div className={`stat ${tone(pnl)}`}>{money(pnl)}</div></div>
+        <div><div className="hint">持仓盈亏</div><div className={`stat ${tone(pnl)}`}>{money(pnl)}</div><div className="hint">当前持仓相对成本</div></div>
+        <div><div className="hint">历史盈亏</div><div className={`stat ${tone(historyPnl ?? null)}`}>{money(historyPnl ?? null)}</div><div className="hint">各股票全部买卖，含已清仓</div></div>
         <div><div className="hint">已实现盈亏</div><div className={`stat ${tone(realized || 0)}`}>{money(realized || 0)}</div><div className="hint">含已清仓和部分卖出</div></div>
         <div><div className="hint">盈亏比例</div><div className={`stat ${tone(pnlPct)}`}>{pct(pnlPct)}</div><div className="hint">相对持仓成本 {money(cost)}</div></div>
       </div>
@@ -469,7 +583,8 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                 <SortHead label="成本" k="cost" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="现价" k="price" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="涨跌幅" k="swing" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
-                <SortHead label="盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="持仓盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="历史盈亏" k="histPnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="持有市值" k="value" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="修正后市值" k="adjValue" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="成本占比" k="costWeight" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
@@ -485,6 +600,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                   <td className="num">{px(stats.price)}</td>
                   <td className={`num ${tone(stats.swing)}`}>{pct(stats.swing)}</td>
                   <td className={`num ${tone(stats.pnl)}`}>{money(stats.pnl)}</td>
+                  <td className={`num ${tone(stats.histPnl)}`}>{money(stats.histPnl)}</td>
                   <td className="num">{money(stats.value)}</td>
                   <td className="num">{money(adjustedValue({ plan, live: stats, holders }, factor))}</td>
                   <td className="num">{pct(costWeight(plan, base))}</td>
@@ -495,27 +611,37 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
           </table>
         </div>
         {rows.length === 0 ? <p className="hint">{emptyHint || "还没有持仓。"}</p> : null}
-        {closed && closed.length ? (
-          <div className="table-wrap">
-            <h3>已清仓</h3>
-            <table className="board">
-              <thead>
-                <tr><th>仓位</th><th>建仓</th><th>清仓</th><th className="num">已实现盈亏</th></tr>
-              </thead>
-              <tbody>
-                {closed.map(({ plan }) => (
-                  <tr key={plan.id} onClick={() => onOpen(plan.id)}>
-                    <td>{plan.name}<div className="hint">{lotLabel(plan)}</div></td>
-                    <td>{plan.opened_on || "—"}</td>
-                    <td>{plan.closed_on || plan.view.flat_date || "—"}</td>
-                    <td className={`num ${tone(plan.view.realized_pnl)}`}>{money(plan.view.realized_pnl)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
       </Fold>
+      {closed && closed.length ? (
+        <div className="table-wrap">
+          <h3>已清仓</h3>
+          <p className="hint">已经卖掉的仓位。建仓和清仓按这笔自己的成交日期。{periodHint || ""}</p>
+          <table className="board">
+            <thead>
+              <tr>
+                <th>仓位</th>
+                {combined ? <th>账本</th> : null}
+                <th>建仓</th>
+                <th>清仓</th>
+                <th className="num">持仓盈亏</th>
+                <th className="num">历史盈亏</th>
+              </tr>
+            </thead>
+            <tbody>
+              {closed.map((row) => (
+                <tr key={`${row.ownerId || ""}-${row.plan.id}`} onClick={() => onOpenClosed(row)}>
+                  <td>{row.plan.name}<div className="hint">{lotLabel(row.plan)}</div></td>
+                  {combined ? <td>{row.owner || "—"}</td> : null}
+                  <td>{openedOn(row.plan) || "—"}</td>
+                  <td>{closedOn(row.plan) || "—"}</td>
+                  <td className="num">{money(0)}</td>
+                  <td className={`num ${tone(row.live.histPnl)}`}>{money(row.live.histPnl)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
       {rows.some((row) => row.live.price != null && row.plan.view.shares > 0) ? (
         <Fold title="模拟" open={false}>
           <PriceSim rows={rows} cash={cash} units={units} factor={factor} anchor={params.anchor_multiple} />
@@ -619,7 +745,7 @@ function projectRow(row: Row, shock: Shock | undefined, lot: LotSim | undefined,
   const sharesAfter = lot.side === "buy" ? held + qty : held - qty;
   const plan = { ...row.plan, view: { ...row.plan.view, shares: sharesAfter, c: unit } };
   const live = sharesAfter <= 0
-    ? { price: mark, value: 0, pnl: 0, swing: null, drawdown: null }
+    ? { price: mark, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null }
     : liveOf(plan, mark ?? undefined, anchor);
   const amount = Math.round(tradePrice * qty * 100) / 100;
   return { row: { ...row, plan, live }, cashDelta: lot.side === "buy" ? -amount : amount, error: "", traded: true };
@@ -1012,6 +1138,7 @@ function sortValue(row: Row, key: SortKey, bookValue = 0, assets = 0, factor = 1
   if (key === "costWeight") return costWeight(row.plan, bookValue);
   if (key === "assetWeight") return assets > 0 && row.live.value != null ? row.live.value / assets : null;
   if (key === "adjValue") return adjustedValue(row, factor);
+  if (key === "histPnl") return row.live.histPnl;
   return row.live[key];
 }
 
@@ -1119,14 +1246,14 @@ function previewMove(
     : cost;
   const quote = quotes[code] ?? quotes[input.code.trim()];
   const mark = base ? (quote ?? listed?.live.price ?? base.view.last_price ?? undefined) : (quote ?? input.price);
-  const beforeLive = listed?.live || (base ? liveOf(base, mark, anchor) : { price: null, value: null, pnl: null, swing: null, drawdown: null });
-  const beforeStock = { shares: held, cost: held > 0 ? cost : null, live: held > 0 ? beforeLive : { price: beforeLive.price, value: 0, pnl: 0, swing: null, drawdown: null } };
+  const beforeLive = listed?.live || (base ? liveOf(base, mark, anchor) : { price: null, value: null, pnl: null, histPnl: null, swing: null, drawdown: null });
+  const beforeStock = { shares: held, cost: held > 0 ? cost : null, live: held > 0 ? beforeLive : { price: beforeLive.price, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null } };
   const afterPlan = {
     ...(base || { code, view: { h: null, r: null, last_price: null, c: null, shares: 0 } }),
     view: { ...(base?.view || { h: null, r: null, last_price: null, c: null, shares: 0 }), shares: heldAfter, c: costAfter },
   } as Plan;
   const afterLive = heldAfter <= 0
-    ? { price: mark ?? null, value: 0, pnl: 0, swing: null, drawdown: null }
+    ? { price: mark ?? null, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null }
     : liveOf(afterPlan, mark, anchor);
   const replaced = rows.flatMap((row) => {
     if (!sameCode(row.plan.code, code)) return [row];
@@ -1228,7 +1355,7 @@ function Compare({ title, after, lines }: { title: string; after?: string; lines
   );
 }
 
-function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, cash, units, factor, quotes, anchorMultiple, onDraftCode }: {
+function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, plans, cash, units, factor, quotes, anchorMultiple, onDraftCode }: {
   gate: Gate;
   plan: Plan | null;
   owner: string;
@@ -1239,6 +1366,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   source: string;
   onRefresh: (next: number) => void;
   rows: Row[];
+  plans: Plan[];
   cash: number;
   units: number;
   factor: number;
@@ -1257,7 +1385,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   const symbol = useSymbol(plan ? "" : code, gate.quoteSource, gate.draft?.name || "");
   const name = plan?.name || symbol.name;
   const view = plan?.view;
-  const stats = plan ? liveOf(plan, quotePrice, gate.snap.rule.params.anchor_multiple) : null;
+  const stats = plan ? withHistory(plan, plans, quotes, gate.snap.rule.params.anchor_multiple) : null;
   const params = gate.snap.rule.params;
   const pause = view?.c == null ? null : view.c * params.p0_pause;
   const cancel = view?.c == null ? null : view.c * params.p0_cancel;
@@ -1366,11 +1494,14 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           </div>
           <div className="metrics">
             <div><div className="hint">股票类型</div><div className="stat">{plan?.asset_label}</div></div>
+            <div><div className="hint">建仓</div><div className="stat">{plan ? openedOn(plan) || "—" : "—"}</div></div>
+            {plan && plan.view.shares <= 0 ? <div><div className="hint">清仓</div><div className="stat">{closedOn(plan) || "—"}</div></div> : null}
             <div><div className="hint">持仓数量</div><div className="stat">{shares(view.shares)}</div></div>
             <div><div className="hint">建仓成本</div><div className="stat">{px(view.c)}</div></div>
             <div><div className="hint">现价</div><div className="stat">{px(stats.price)}</div></div>
             <div><div className="hint">涨跌幅</div><div className={`stat ${tone(stats.swing)}`}>{pct(stats.swing)}</div></div>
-            <div><div className="hint">盈亏</div><div className={`stat ${tone(stats.pnl)}`}>{money(stats.pnl)}</div></div>
+            <div><div className="hint">持仓盈亏</div><div className={`stat ${tone(view.shares > 0 ? stats.pnl : 0)}`}>{money(view.shares > 0 ? stats.pnl : 0)}</div><div className="hint">现价相对剩余成本</div></div>
+            <div><div className="hint">历史盈亏</div><div className={`stat ${tone(stats.histPnl)}`}>{money(stats.histPnl)}</div><div className="hint">这只股票全部买卖，含已清仓</div></div>
             <div><div className="hint">市值</div><div className="stat">{money(stats.value)}</div></div>
             <div><div className="hint">修正后市值</div><div className="stat">{money(scaled(stats.value, factor))}</div><div className="hint">市值 × 修正系数</div></div>
             <div><div className="hint">修正后总资产</div><div className="stat">{money(scaled(bookAssets, factor))}</div><div className="hint">总资产 × 修正系数</div></div>
@@ -1764,7 +1895,7 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const held = plan.view.shares;
   const price = quote ?? plan.view.last_price;
   if (held <= 0) {
-    return { price, value: 0, pnl: plan.view.realized_pnl, swing: null, drawdown: null };
+    return { price, value: 0, pnl: 0, histPnl: plan.view.realized_pnl, swing: null, drawdown: null };
   }
   const high = price == null ? plan.view.h : Math.max(plan.view.h ?? price, price);
   let anchor = plan.view.r ?? cost;
@@ -1773,12 +1904,86 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const value = price != null ? held * price : null;
   const pnl = price != null && cost != null ? (price - cost) * held : null;
   const swing = price != null && cost ? price / cost - 1 : null;
-  return { price, value, pnl, swing, drawdown };
+  return { price, value, pnl, histPnl: null, swing, drawdown };
+}
+
+function lotLifetime(plan: Plan, holdingPnl: number | null) {
+  const realized = plan.view.realized_pnl || 0;
+  if (plan.view.shares <= 0) return plan.view.realized_pnl;
+  if (holdingPnl == null) return plan.view.realized_pnl;
+  return realized + holdingPnl;
+}
+
+function stockHistoryPnl(code: string, plans: Plan[], quote: number | undefined, anchor: number) {
+  const lots = plans.filter((item) => sameCode(item.code, code) && item.fills.length > 0);
+  if (!lots.length) return null;
+  let total = 0;
+  let known = false;
+  lots.forEach((plan) => {
+    const piece = lotLifetime(plan, liveOf(plan, quote, anchor).pnl);
+    if (piece == null) return;
+    total += piece;
+    known = true;
+  });
+  const dividend = (lots[0].actions || []).reduce((sum, item) => sum + (item.cash_amount || 0), 0);
+  return known ? total + dividend : null;
+}
+
+function withHistory(plan: Plan, plans: Plan[], quotes: Record<string, number>, anchor: number): Live {
+  const stats = liveOf(plan, quotes[plan.code], anchor);
+  return { ...stats, histPnl: stockHistoryPnl(plan.code, plans, quotes[plan.code], anchor) };
+}
+
+function bookHistoryPnl(plans: Plan[], quotes: Record<string, number>, anchor: number) {
+  return sumKnown([...new Set(plans.filter((item) => item.fills.length > 0).map((item) => item.code))].map((code) => stockHistoryPnl(code, plans, quotes[code], anchor)));
+}
+
+function combinedHistoryPnl(code: string, entries: BookSnap[], quotes: Record<string, number>) {
+  return sumKnown(entries.map((entry) => stockHistoryPnl(code, entry.snap.plans, quotes[code], entry.snap.rule.params.anchor_multiple)));
+}
+
+function hasTrades(plan: Plan) {
+  return (plan.fills || []).length > 0;
+}
+
+function openedOn(plan: Plan) {
+  return plan.opened_on || plan.fills[0]?.trade_date || "";
+}
+
+function closedOn(plan: Plan) {
+  if (plan.view.shares > 0) return "";
+  const sells = plan.fills.filter((item) => item.side === "sell");
+  return plan.closed_on || plan.view.flat_date || sells[sells.length - 1]?.trade_date || "";
+}
+
+function historyWindow(period: HistoryPeriod, asOf: string, from: string, to: string) {
+  if (period === "all") return { start: "", end: "" };
+  if (period === "custom") return { start: from, end: to };
+  if (period === "year") return { start: `${asOf.slice(0, 4)}-01-01`, end: asOf };
+  const days = period === "30" ? 29 : 89;
+  return { start: shiftDay(asOf, -days), end: asOf };
+}
+
+function inHistoryWindow(plan: Plan, period: { start: string; end: string }) {
+  if (!period.start && !period.end) return true;
+  const opened = openedOn(plan);
+  const closed = closedOn(plan) || opened;
+  if (period.start && closed && closed < period.start) return false;
+  if (period.end && opened && opened > period.end) return false;
+  return true;
+}
+
+function shiftDay(day: string, delta: number) {
+  const [year, month, date] = day.split("-").map(Number);
+  const next = new Date(year, month - 1, date + delta);
+  const mm = String(next.getMonth() + 1).padStart(2, "0");
+  const dd = String(next.getDate()).padStart(2, "0");
+  return `${next.getFullYear()}-${mm}-${dd}`;
 }
 
 function lotLabel(plan: Plan) {
-  const opened = plan.opened_on || plan.fills[0]?.trade_date || "未建仓";
-  const closed = plan.closed_on || plan.view.flat_date;
+  const opened = openedOn(plan) || "未建仓";
+  const closed = closedOn(plan);
   return closed ? `${plan.code} · 建仓 ${opened} · 清仓 ${closed}` : `${plan.code} · 建仓 ${opened}`;
 }
 
@@ -1837,8 +2042,8 @@ function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
   const parts: Row[] = [];
   entries.forEach((entry) => {
     entry.snap.plans.forEach((plan) => {
-      if (plan.view.shares <= 0) return;
-      const stats = liveOf(plan, quotes[plan.code], entry.snap.rule.params.anchor_multiple);
+      if (!hasTrades(plan) || plan.view.shares <= 0) return;
+      const stats = withHistory(plan, entry.snap.plans, quotes, entry.snap.rule.params.anchor_multiple);
       parts.push({ plan, live: stats });
       const holder: Holder = { username: entry.person.username, ownerId: entry.person.id, planId: plan.id, factor: entry.snap.account.nav_factor > 0 ? entry.snap.account.nav_factor : 1, plan, live: stats };
       byCode.set(plan.code, [...(byCode.get(plan.code) || []), holder]);
@@ -1867,6 +2072,7 @@ function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
         price,
         value: sumKnown(holders.map((holder) => holder.live.value)),
         pnl,
+        histPnl: sumKnown(holders.map((holder) => holder.live.histPnl)),
         swing: pnl == null ? null : rate(pnl, costAmt),
         drawdown: weightedDrawdown(holders),
       },
@@ -1894,7 +2100,8 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
               <th className="num">成本</th>
               <th className="num">现价</th>
               <th className="num">涨跌幅</th>
-              <th className="num">盈亏</th>
+              <th className="num">持仓盈亏</th>
+              <th className="num">历史盈亏</th>
               <th className="num">市值</th>
               <th className="num">修正后市值</th>
               <th></th>
@@ -1909,6 +2116,7 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
                 <td className="num">{px(holder.live.price)}</td>
                 <td className={`num ${tone(holder.live.swing)}`}>{pct(holder.live.swing)}</td>
                 <td className={`num ${tone(holder.live.pnl)}`}>{money(holder.live.pnl)}</td>
+                <td className={`num ${tone(holder.live.histPnl)}`}>{money(holder.live.histPnl)}</td>
                 <td className="num">{money(holder.live.value)}</td>
                 <td className="num">{money(scaled(holder.live.value, holder.factor))}</td>
                 <td><button className="btn secondary" type="button" onClick={() => onOpen(holder.ownerId, holder.planId)}>打开</button></td>
@@ -1951,6 +2159,15 @@ function storedRefresh() {
   const raw = localStorage.getItem("td-refresh-ms");
   const value = raw == null ? 3000 : Number(raw);
   return (REFRESH as readonly number[]).includes(value) ? value : 3000;
+}
+
+function storedShowHistory() {
+  return localStorage.getItem(HISTORY_SHOW) !== "0";
+}
+
+function storedHistoryPeriod(): HistoryPeriod {
+  const raw = localStorage.getItem(HISTORY_PERIOD) || "all";
+  return (PERIODS as readonly string[]).includes(raw) ? raw as HistoryPeriod : "all";
 }
 
 function readNames(): Record<string, string> {

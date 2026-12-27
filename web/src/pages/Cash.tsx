@@ -402,7 +402,7 @@ export function CashPage({ gate }: { gate: Gate }) {
                 {closed.map((plan) => (
                   <tr key={plan.id}>
                     <td>{plan.code} {plan.name}</td>
-                    <td>{plan.opened_on || "—"}</td>
+                    <td>{plan.opened_on || plan.fills[0]?.trade_date || "—"}</td>
                     <td>{plan.closed_on || plan.view.flat_date || "—"}</td>
                     <td className="num">{money(plan.view.realized_pnl)}</td>
                   </tr>
