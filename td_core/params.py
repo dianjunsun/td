@@ -77,6 +77,8 @@ class RuleParams:
     sell_tolerance_pct: Decimal = Decimal("0.02")
     min_sample: int = 20
     off_rule_limit: Decimal = Decimal("0.05")
+    pnl_alert_profit: Decimal = Decimal("0")
+    pnl_alert_loss: Decimal = Decimal("0")
 
     @property
     def path_loss(self) -> Decimal:
@@ -164,6 +166,8 @@ class RuleParams:
             "sell_tolerance_pct": format(self.sell_tolerance_pct, "f"),
             "min_sample": self.min_sample,
             "off_rule_limit": format(self.off_rule_limit, "f"),
+            "pnl_alert_profit": format(self.pnl_alert_profit, "f"),
+            "pnl_alert_loss": format(self.pnl_alert_loss, "f"),
         }
 
     @classmethod
@@ -222,6 +226,8 @@ class RuleParams:
             sell_tolerance_pct=D(pick("sell_tolerance_pct")),
             min_sample=int(pick("min_sample")),
             off_rule_limit=D(pick("off_rule_limit")),
+            pnl_alert_profit=D(pick("pnl_alert_profit")),
+            pnl_alert_loss=D(pick("pnl_alert_loss")),
         )
 
     def validate(self) -> list[str]:
@@ -320,6 +326,9 @@ class RuleParams:
         ):
             problems.append("账户回撤的下调、防守、停机三档必须递增")
         unit("规则外比例目标", self.off_rule_limit)
+        for name, value in (("盈利提示", self.pnl_alert_profit), ("亏损提示", self.pnl_alert_loss)):
+            if value < 0 or value > Decimal("10"):
+                problems.append(f"{name}要在 0 到 1000% 之间，0 表示不提示")
         return problems
 
     def sections(self) -> list[dict]:

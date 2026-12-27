@@ -163,6 +163,38 @@ class PositionIn(BaseModel):
     shares: float | None = None
     source: str = ""
     owner_id: str = ""
+    plan_id: int | None = None
+
+
+class HistoryFillIn(BaseModel):
+    side: str
+    trade_date: str
+    price: float
+    shares: float
+
+
+class HistoryIn(BaseModel):
+    code: str
+    name: str = ""
+    asset_type: str = "large_cap"
+    source: str = ""
+    owner_id: str = ""
+    fills: list[HistoryFillIn] = Field(default_factory=list)
+
+
+class HistoryPnlIn(BaseModel):
+    occurred_on: str
+    kind: str = "loss"
+    amount: float
+    note: str = ""
+    owner_id: str = ""
+
+
+class StockAlertIn(BaseModel):
+    code: str
+    alert_profit: str = ""
+    alert_loss: str = ""
+    owner_id: str = ""
 
 
 class FillEdit(BaseModel):
@@ -593,6 +625,28 @@ def create_app() -> FastAPI:
     def withdraw_capital(request: Request, flow_id: int, owner_id: str = ""):
         user, service = open_book(request, owner_id)
         return service.withdraw_capital(flow_id, actor=(user.id, user.username))
+
+    @app.post("/api/capital/history")
+    def record_history(request: Request, body: HistoryIn):
+        user, service = open_book(request, body.owner_id)
+        data = body.model_dump()
+        data["code"], data["name"] = bind_symbol(request, body.code, body.name, body.source)
+        return service.record_history(data, actor=(user.id, user.username))
+
+    @app.post("/api/capital/history-pnl")
+    def record_history_pnl(request: Request, body: HistoryPnlIn):
+        user, service = open_book(request, body.owner_id)
+        return service.record_history_pnl(body.model_dump(), actor=(user.id, user.username))
+
+    @app.post("/api/capital/history-pnl/{row_id}/withdraw")
+    def withdraw_history_pnl(request: Request, row_id: int, owner_id: str = ""):
+        user, service = open_book(request, owner_id)
+        return service.withdraw_history_pnl(row_id, actor=(user.id, user.username))
+
+    @app.post("/api/positions/alert")
+    def set_stock_alert(request: Request, body: StockAlertIn):
+        user, service = open_book(request, body.owner_id)
+        return service.set_stock_alert(body.model_dump(), actor=(user.id, user.username))
 
     @app.post("/api/plans")
     def create_plan(request: Request, body: PlanIn):

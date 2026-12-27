@@ -104,6 +104,15 @@ export function RulesPage({ gate }: { gate: Gate }) {
       </section>
 
       <section className="card stack">
+        <h2>单只股票盈亏提示</h2>
+        <p className="hint">相对这只股票的建仓成本。填 0 表示不提示。仓位页上，达到幅度的股票会弹出提示。某一只也可以在它的仓位里单独改。</p>
+        <div className="grid">
+          <PercentField label="盈利达到就提示" value={params.pnl_alert_profit || 0} onChange={(value) => patch({ pnl_alert_profit: value })} />
+          <PercentField label="亏损达到就提示" value={params.pnl_alert_loss || 0} onChange={(value) => patch({ pnl_alert_loss: value })} />
+        </div>
+      </section>
+
+      <section className="card stack">
         <h2>股票类型仓位</h2>
         <p className="hint">这一类股票的市值占账户的上限。只用来对照，记账本身不受它拦截。</p>
         <div className="grid">

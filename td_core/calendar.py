@@ -60,6 +60,14 @@ def is_trading_day(day: date) -> bool:
     return day.weekday() < 5 and day not in _CLOSED
 
 
+def previous_trading_day(day: date) -> date:
+    """day 当天若是交易日就返回当天，否则回到之前最近的交易日。"""
+    cursor = day
+    while not is_trading_day(cursor):
+        cursor -= timedelta(days=1)
+    return cursor
+
+
 def add_trading_days(start: date, n: int) -> date:
     """start 之后的第 n 个交易日，不含 start 当天。"""
     if n < 0:
@@ -85,6 +93,10 @@ def nth_trading_day_inclusive(start: date, n: int) -> date:
             if seen == n:
                 return day
         day += timedelta(days=1)
+
+
+def closed_days() -> list[str]:
+    return sorted(day.isoformat() for day in _CLOSED)
 
 
 def calendar_warning(days: list[date]) -> str | None:

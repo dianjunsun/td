@@ -48,7 +48,17 @@ CREATE TABLE IF NOT EXISTS instruments (
   industry TEXT NOT NULL DEFAULT '',
   theme TEXT NOT NULL DEFAULT '',
   high_vol INTEGER NOT NULL DEFAULT 0,
-  liquidity_note TEXT NOT NULL DEFAULT ''
+  liquidity_note TEXT NOT NULL DEFAULT '',
+  alert_profit TEXT NOT NULL DEFAULT '',
+  alert_loss TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS history_adjustments (
+  id INTEGER PRIMARY KEY,
+  occurred_on TEXT NOT NULL,
+  cash_delta TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -93,7 +103,8 @@ CREATE TABLE IF NOT EXISTS fills (
   off_rule INTEGER NOT NULL DEFAULT 0,
   off_rule_reason TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  backfill INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS marks (
@@ -220,6 +231,27 @@ class Database:
             ):
                 if name not in corp_columns:
                     conn.execute(f"ALTER TABLE corporate_actions ADD COLUMN {name} {ddl}")
+            fill_columns = {row[1] for row in conn.execute("PRAGMA table_info(fills)")}
+            if "backfill" not in fill_columns:
+                conn.execute("ALTER TABLE fills ADD COLUMN backfill INTEGER NOT NULL DEFAULT 0")
+            instrument_columns = {row[1] for row in conn.execute("PRAGMA table_info(instruments)")}
+            for name, ddl in (
+                ("alert_profit", "TEXT NOT NULL DEFAULT ''"),
+                ("alert_loss", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if name not in instrument_columns:
+                    conn.execute(f"ALTER TABLE instruments ADD COLUMN {name} {ddl}")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS history_adjustments (
+                  id INTEGER PRIMARY KEY,
+                  occurred_on TEXT NOT NULL,
+                  cash_delta TEXT NOT NULL,
+                  note TEXT NOT NULL DEFAULT '',
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
             account_columns = {row[1] for row in conn.execute("PRAGMA table_info(account)")}
             for name, ddl in (
                 ("nav_factor", "TEXT NOT NULL DEFAULT '1'"),

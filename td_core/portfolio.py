@@ -406,9 +406,13 @@ def build_position(
 
     realized = None
     unrealized = None
+    buy_cash = sum((lot.amount for lot in buys), Decimal("0"))
+    sell_cash = sum((lot.amount for lot in sells), Decimal("0"))
     if original > EPS and held <= EPS:
-        realized = money(sum((lot.amount for lot in sells), Decimal("0")) - sum((lot.amount for lot in buys), Decimal("0")))
-    elif held > EPS and cost is not None:
+        realized = money(sell_cash - buy_cash)
+    elif sells:
+        realized = money(sell_cash - (buy_cash - cost_amt))
+    if held > EPS and cost is not None:
         unrealized = money(market_value - cost_amt)
 
     band = profit_band(cost, high, rules)

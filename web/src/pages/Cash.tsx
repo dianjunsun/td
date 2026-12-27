@@ -23,6 +23,16 @@ type Contributor = {
   last_at: string;
 };
 
+type HistoryPnl = {
+  id: number;
+  occurred_on: string;
+  cash_delta: number;
+  kind: "profit" | "loss";
+  kind_label: string;
+  amount: number;
+  note: string;
+};
+
 type Book = {
   cash: number;
   contributed: number;
@@ -30,11 +40,13 @@ type Book = {
   net: number;
   trade_cash: number;
   dividend: number;
+  history_pnl: number;
   opening: number;
   principal: number;
   units: number;
   contributors: Contributor[];
   flows: Flow[];
+  history: HistoryPnl[];
 };
 
 function nowLocal(): string {
@@ -59,6 +71,20 @@ export function CashPage({ gate }: { gate: Gate }) {
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [busy, setBusy] = useState<number | null>(null);
+  const tradeDay = gate.snap.account.last_trading_day || gate.asOf;
+  const [histCode, setHistCode] = useState("");
+  const [histAsset, setHistAsset] = useState("large_cap");
+  const [buyDay, setBuyDay] = useState(tradeDay);
+  const [buyPrice, setBuyPrice] = useState("");
+  const [buyQty, setBuyQty] = useState("");
+  const [sellDay, setSellDay] = useState("");
+  const [sellPrice, setSellPrice] = useState("");
+  const [sellQty, setSellQty] = useState("");
+  const [pnlDay, setPnlDay] = useState(tradeDay);
+  const [pnlKind, setPnlKind] = useState<"profit" | "loss">("loss");
+  const [pnlAmount, setPnlAmount] = useState("");
+  const [pnlNote, setPnlNote] = useState("");
+  const closed = (owner ? [] : gate.snap.plans).filter((item) => item.view.shares <= 0 && item.fills.length > 0);
 
   async function load(nextOwner = owner) {
     const query = nextOwner ? `?owner_id=${encodeURIComponent(nextOwner)}` : "";
@@ -145,7 +171,7 @@ export function CashPage({ gate }: { gate: Gate }) {
           </label>
         ) : null}
       </div>
-      <p className="hint">当前现金等于期初现金、净出资、买卖净额和分红到账。实收资本是份额：期初现金按单位净值 1.0000 计入，之后的出资和撤资按当时单位净值折算。仓位页的单位净值等于资产净值除以这里的实收资本。</p>
+      <p className="hint">当前现金等于期初现金、净出资、买卖净额、分红到账和历史盈亏。历史补记不改当前现金，只把录入前已经发生的买卖和盈亏补进期初，这样净值能反映以前的结果。实收资本是份额：期初现金按单位净值 1.0000 计入，之后的出资和撤资按当时单位净值折算。仓位页的单位净值等于资产净值除以这里的实收资本。</p>
       <div className="summary">
         <div><div className="hint">当前现金</div><div className="stat">{money(book?.cash)}</div></div>
         <div><div className="hint">期初现金</div><div className="stat">{money(book?.opening)}</div><div className="hint">记出资之前已在账上</div></div>
@@ -155,6 +181,7 @@ export function CashPage({ gate }: { gate: Gate }) {
         <div><div className="hint">实收资本</div><div className="stat">{money(book?.units)}</div><div className="hint">份额，进出按当时净值折算</div></div>
         <div><div className="hint">买卖净额</div><div className="stat">{money(book?.trade_cash)}</div><div className="hint">卖出减去买入</div></div>
         <div><div className="hint">分红到账</div><div className="stat">{money(book?.dividend)}</div><div className="hint">现金分红，不算出资</div></div>
+        <div><div className="hint">历史盈亏</div><div className="stat">{money(book?.history_pnl)}</div><div className="hint">补记的现金盈亏，不改当前现金</div></div>
       </div>
 
       <h3>{editing ? "修改这笔" : "记一笔"}</h3>
@@ -230,6 +257,161 @@ export function CashPage({ gate }: { gate: Gate }) {
           </tbody>
         </table>
       </div>
+
+      <h3>补记历史成交</h3>
+      <p className="hint">录入系统前已经发生、但还没记进账本的买卖。当前现金已经包含这些结果，所以这里不再加减现金。已经清仓的股票也会留在仓位里，并计入净值。同一笔亏损不要既补成交又补历史盈亏。</p>
+      <div className="grid">
+        <label>代码
+          <input value={histCode} onChange={(event) => setHistCode(event.target.value)} placeholder="6 位代码" />
+        </label>
+        <label>股票类型
+          <select value={histAsset} onChange={(event) => setHistAsset(event.target.value)}>
+            <option value="large_cap">大型公司</option>
+            <option value="growth">成长股</option>
+            <option value="high_vol">高波动</option>
+            <option value="broad_etf">宽基 ETF</option>
+            <option value="sector_etf">行业 ETF</option>
+          </select>
+        </label>
+        <label>买入日期<input type="date" value={buyDay} onChange={(event) => setBuyDay(event.target.value)} /></label>
+        <label>买入价格<input value={buyPrice} inputMode="decimal" onChange={(event) => setBuyPrice(event.target.value)} /></label>
+        <label>买入数量<input value={buyQty} inputMode="decimal" onChange={(event) => setBuyQty(event.target.value)} /></label>
+        <label>卖出日期<input type="date" value={sellDay} onChange={(event) => setSellDay(event.target.value)} /></label>
+        <label>卖出价格<input value={sellPrice} inputMode="decimal" onChange={(event) => setSellPrice(event.target.value)} /></label>
+        <label>卖出数量<input value={sellQty} inputMode="decimal" onChange={(event) => setSellQty(event.target.value)} /></label>
+      </div>
+      <div className="row">
+        <button className="btn" type="button" disabled={saving} onClick={async () => {
+          const fills = [{ side: "buy", trade_date: buyDay, price: Number(buyPrice), shares: Number(buyQty) }];
+          if (sellDay || sellPrice || sellQty) fills.push({ side: "sell", trade_date: sellDay, price: Number(sellPrice), shares: Number(sellQty) });
+          if (!histCode.trim() || fills.some((item) => !item.trade_date || !(item.price > 0) || !(item.shares > 0))) {
+            gate.report(new Error("代码、日期、价格和数量都要填。"));
+            return;
+          }
+          setSaving(true);
+          try {
+            await api("/api/capital/history", {
+              method: "POST",
+              body: JSON.stringify({
+                code: histCode.trim(),
+                asset_type: histAsset,
+                source: gate.quoteSource,
+                owner_id: owner,
+                fills,
+              }),
+            });
+            await load();
+            gate.report("");
+            if (!owner) await gate.reload();
+            setBuyPrice("");
+            setBuyQty("");
+            setSellDay("");
+            setSellPrice("");
+            setSellQty("");
+          } catch (error) {
+            gate.report(error);
+          } finally {
+            setSaving(false);
+          }
+        }}>补记成交</button>
+      </div>
+
+      <h3>补记历史盈亏</h3>
+      <p className="hint">以前现金上已经发生、又对不上某一笔股票成交的盈亏。例如历史上现金 1000 万，录入时只剩 800 万，这里记一笔历史亏损 200 万，期初回到 1000 万，净值就是 0.8。当前现金保持录入时的数字。</p>
+      <div className="grid">
+        <label>日期<input type="date" value={pnlDay} onChange={(event) => setPnlDay(event.target.value)} /></label>
+        <label>方向
+          <select value={pnlKind} onChange={(event) => setPnlKind(event.target.value as "profit" | "loss")}>
+            <option value="loss">历史亏损</option>
+            <option value="profit">历史盈利</option>
+          </select>
+        </label>
+        <label>金额<input value={pnlAmount} inputMode="decimal" onChange={(event) => setPnlAmount(event.target.value)} /></label>
+        <label className="span-2">备注<input value={pnlNote} onChange={(event) => setPnlNote(event.target.value)} placeholder="可选" /></label>
+      </div>
+      <div className="row">
+        <button className="btn" type="button" disabled={saving} onClick={async () => {
+          const next = Number(pnlAmount);
+          if (!pnlDay || !(next > 0)) {
+            gate.report(new Error("日期和金额都要填，金额要大于 0。"));
+            return;
+          }
+          setSaving(true);
+          try {
+            const data = await api<Book>("/api/capital/history-pnl", {
+              method: "POST",
+              body: JSON.stringify({ occurred_on: pnlDay, kind: pnlKind, amount: next, note: pnlNote.trim(), owner_id: owner }),
+            });
+            setBook(data);
+            setPnlAmount("");
+            setPnlNote("");
+            gate.report("");
+            if (!owner) await gate.reload();
+          } catch (error) {
+            gate.report(error);
+          } finally {
+            setSaving(false);
+          }
+        }}>补记盈亏</button>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日期</th><th>方向</th><th className="num">金额</th><th>备注</th><th></th></tr>
+          </thead>
+          <tbody>
+            {(book?.history || []).map((row) => (
+              <tr key={row.id}>
+                <td>{row.occurred_on}</td>
+                <td>{row.kind_label}</td>
+                <td className="num">{money(row.amount)}</td>
+                <td>{row.note || "—"}</td>
+                <td>
+                  <button className="btn secondary" type="button" disabled={busy === row.id} onClick={async () => {
+                    if (!window.confirm(`撤回这笔${row.kind_label}？`)) return;
+                    setBusy(row.id);
+                    try {
+                      const query = owner ? `?owner_id=${encodeURIComponent(owner)}` : "";
+                      const data = await api<Book>(`/api/capital/history-pnl/${row.id}/withdraw${query}`, { method: "POST" });
+                      setBook(data);
+                      gate.report("");
+                      if (!owner) await gate.reload();
+                    } catch (error) {
+                      gate.report(error);
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}>撤回</button>
+                </td>
+              </tr>
+            ))}
+            {book && (book.history || []).length === 0 ? <tr><td colSpan={5}>还没有历史盈亏。</td></tr> : null}
+          </tbody>
+        </table>
+      </div>
+
+      {closed.length ? (
+        <>
+          <h3>已清仓</h3>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>仓位</th><th>建仓</th><th>清仓</th><th className="num">已实现盈亏</th></tr>
+              </thead>
+              <tbody>
+                {closed.map((plan) => (
+                  <tr key={plan.id}>
+                    <td>{plan.code} {plan.name}</td>
+                    <td>{plan.opened_on || "—"}</td>
+                    <td>{plan.closed_on || plan.view.flat_date || "—"}</td>
+                    <td className="num">{money(plan.view.realized_pnl)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }

@@ -225,7 +225,7 @@ def test_position_book_keeps_cost_price_and_size(client):
     assert "超过持仓" in too_many.json()["detail"]
 
 
-def test_rebuy_after_flat_stays_on_the_same_position(client):
+def test_rebuy_after_flat_opens_a_new_position(client):
     first = client.post("/api/positions", json={
         "code": "600519",
         "name": "贵州茅台",
@@ -259,15 +259,23 @@ def test_rebuy_after_flat_stays_on_the_same_position(client):
         "shares": 100,
     })
     assert again.status_code == 200, again.text
-    assert again.json()["plan_id"] == first.json()["plan_id"]
+    assert again.json()["plan_id"] != first.json()["plan_id"]
     snapshot = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()
     plans = [item for item in snapshot["plans"] if item["code"] == "600519"]
-    assert len(plans) == 1
-    assert plans[0]["view"]["shares"] == 100
-    assert plans[0]["view"]["c"] == pytest.approx(20)
-    assert [(row["side"], row["price"], row["shares"]) for row in plans[0]["fills"]] == [
+    assert len(plans) == 2
+    closed = next(item for item in plans if item["view"]["shares"] == 0)
+    opened = next(item for item in plans if item["view"]["shares"] == 100)
+    assert closed["opened_on"] == "2026-11-24"
+    assert closed["closed_on"] == "2026-11-25"
+    assert closed["view"]["realized_pnl"] == pytest.approx(200)
+    assert opened["opened_on"] == "2026-11-26"
+    assert opened["closed_on"] is None
+    assert opened["view"]["c"] == pytest.approx(20)
+    assert [(row["side"], row["price"], row["shares"]) for row in closed["fills"]] == [
         ("buy", 10, 100),
         ("sell", 12, 100),
+    ]
+    assert [(row["side"], row["price"], row["shares"]) for row in opened["fills"]] == [
         ("buy", 20, 100),
     ]
 
@@ -692,3 +700,116 @@ def test_only_admin_can_backup_and_restore(client, monkeypatch):
     assert restored.status_code == 200, restored.text
     assert calls["restore"] == (key, True)
     assert restored.json()["files"] == 1
+
+
+def test_history_backfill_keeps_cash_and_rebuilds_nav(client):
+    put_account(client, cash=8_000_000, nav=8_000_000)
+    recorded = client.post("/api/capital/history", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "fills": [
+            {"side": "buy", "trade_date": "2026-11-24", "price": 50, "shares": 200000},
+            {"side": "sell", "trade_date": "2026-11-25", "price": 40, "shares": 200000},
+        ],
+    })
+    assert recorded.status_code == 200, recorded.text
+    book = client.get("/api/capital").json()
+    assert book["cash"] == 8_000_000
+    assert book["trade_cash"] == -2_000_000
+    assert book["opening"] == 10_000_000
+    assert book["units"] == 10_000_000
+    snap = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()
+    assets = snap["account"]["cash"]
+    assert assets / snap["account"]["units"] == pytest.approx(0.8)
+    closed = [item for item in snap["plans"] if item["code"] == "600519"]
+    assert len(closed) == 1
+    assert closed[0]["view"]["shares"] == 0
+    assert closed[0]["view"]["realized_pnl"] == pytest.approx(-2_000_000)
+    assert closed[0]["fills"][0]["backfill"] is True
+
+
+def test_history_cash_loss_rebuilds_opening_without_moving_cash(client):
+    put_account(client, cash=8_000_000, nav=8_000_000)
+    recorded = client.post("/api/capital/history-pnl", json={
+        "occurred_on": "2026-11-24",
+        "kind": "loss",
+        "amount": 2_000_000,
+        "note": "录入前亏损",
+    })
+    assert recorded.status_code == 200, recorded.text
+    book = recorded.json()
+    assert book["cash"] == 8_000_000
+    assert book["history_pnl"] == -2_000_000
+    assert book["opening"] == 10_000_000
+    assert book["units"] == 10_000_000
+    snap = client.get("/api/snapshot", params={"as_of": "2026-11-26"}).json()["account"]
+    assert snap["cash"] / snap["units"] == pytest.approx(0.8)
+
+
+def test_sell_on_a_closed_day_is_rejected_and_open_lot_can_sell(client):
+    put_account(client)
+    bought = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 10,
+        "shares": 100,
+    })
+    assert bought.status_code == 200, bought.text
+    weekend = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "sell",
+        "trade_date": "2026-12-27",
+        "price": 12,
+        "shares": 10,
+        "plan_id": bought.json()["plan_id"],
+    })
+    assert weekend.status_code == 400
+    assert "不是沪深交易日" in weekend.json()["detail"]
+    sold = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "sell",
+        "trade_date": "2026-12-25",
+        "price": 12,
+        "shares": 10,
+        "plan_id": bought.json()["plan_id"],
+    })
+    assert sold.status_code == 200, sold.text
+    snap = client.get("/api/snapshot", params={"as_of": "2026-12-25"}).json()
+    plan = next(item for item in snap["plans"] if item["id"] == bought.json()["plan_id"])
+    assert plan["view"]["shares"] == 90
+    assert snap["account"]["last_trading_day"] == "2026-12-25"
+
+
+def test_stock_pnl_alert_can_be_saved(client):
+    put_account(client)
+    bought = client.post("/api/positions", json={
+        "code": "600519",
+        "name": "贵州茅台",
+        "asset_type": "large_cap",
+        "action": "trade",
+        "side": "buy",
+        "trade_date": "2026-11-24",
+        "price": 10,
+        "shares": 100,
+    })
+    assert bought.status_code == 200, bought.text
+    saved = client.post("/api/positions/alert", json={
+        "code": "600519",
+        "alert_profit": "0.1",
+        "alert_loss": "0.05",
+    })
+    assert saved.status_code == 200, saved.text
+    plan = client.get("/api/snapshot", params={"as_of": "2026-11-24"}).json()["plans"][0]
+    assert plan["alert_profit"] == pytest.approx(0.1)
+    assert plan["alert_loss"] == pytest.approx(0.05)

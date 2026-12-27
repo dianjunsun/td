@@ -166,8 +166,11 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const sourceLabel = gate.quoteSources.find((item) => item.id === gate.quoteSource)?.label || "";
   const params = (combined ? gate.snap : snap)?.rule.params ?? gate.snap.rule.params;
   const open = plans.filter((item) => item.view.shares > 0);
+  const closed = plans.filter((item) => item.view.shares <= 0 && item.fills.length > 0);
   const merged = combined ? mergeBooks(foreigns, live) : null;
   const rows = merged ? merged.rows : open.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
+  const closedRows = combined ? [] : closed.map((item) => ({ plan: item, live: liveOf(item, live[item.code], params.anchor_multiple) }));
+  const alerts = pnlAlerts(rows);
   const combinedCode = typeof selected === "string" && selected.startsWith("c:") ? selected.slice(2) : "";
   const combinedRow = merged?.rows.find((row) => row.plan.code === combinedCode) || null;
   const account = merged
@@ -179,6 +182,12 @@ export function PositionsPage({ gate }: { gate: Gate }) {
 
   return (
     <div className="positions">
+      {alerts.length ? (
+        <div className="action danger" role="alert">
+          <strong>盈亏提示</strong>
+          {alerts.map((text) => <div key={text}>{text}</div>)}
+        </div>
+      ) : null}
       <Cockpit
         rows={rows}
         parts={merged?.parts}
@@ -193,6 +202,8 @@ export function PositionsPage({ gate }: { gate: Gate }) {
         bookCount={foreigns.length}
         admin={gate.admin}
         emptyHint={combined && !foreigns.length ? "正在汇总各账本…" : undefined}
+        closed={closedRows}
+        realized={closedRows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0) + rows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0)}
         activeCode={activeCode}
         onRefresh={chooseRefresh}
         onUpdate={updateNow}
@@ -251,6 +262,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <strong>{item.code}</strong>
                 <span>{item.name}</span>
               </span>
+              <span className="hint">{lotLabel(item)}</span>
               <span className="pick-facts">
                 <span><span>股数</span><b>{shares(item.view.shares)}</b></span>
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
@@ -306,9 +318,11 @@ type Holder = {
 type Row = { plan: Plan; live: Live; holders?: Holder[] };
 type SortKey = "value" | "adjValue" | "pnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
 
-function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen }: {
+function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, closed, realized, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen }: {
   rows: Row[];
   parts?: Row[];
+  closed?: Row[];
+  realized?: number;
   account: Snapshot["account"] | null;
   params: RuleParams;
   refreshMs: number;
@@ -394,6 +408,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
         <div><div className="hint">持仓市值</div><div className="stat">{money(value)}</div><div className="hint">{rows.length} 只</div></div>
         <div><div className="hint">仓位</div><div className="stat">{pct(base > 0 ? value / base : null)}</div><div className="hint">{regimeNote || `上限 ${pct(account?.regime_cap)}`}</div></div>
         <div><div className="hint">浮动盈亏</div><div className={`stat ${tone(pnl)}`}>{money(pnl)}</div></div>
+        <div><div className="hint">已实现盈亏</div><div className={`stat ${tone(realized || 0)}`}>{money(realized || 0)}</div><div className="hint">含已清仓和部分卖出</div></div>
         <div><div className="hint">盈亏比例</div><div className={`stat ${tone(pnlPct)}`}>{pct(pnlPct)}</div><div className="hint">相对持仓成本 {money(cost)}</div></div>
       </div>
       {onReport ? (
@@ -463,8 +478,8 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
             </thead>
             <tbody>
               {sorted.map(({ plan, live: stats, holders }) => (
-                <tr key={plan.id} className={activeCode && plan.code === activeCode ? "active" : ""} onClick={() => onOpen(plan.id)}>
-                  <td>{plan.name}<div className="hint">{plan.code} · {plan.asset_label}{holders?.length ? ` · ${holders.map((holder) => holder.username).join("、")}` : ""}</div></td>
+                <tr key={plan.id} className={`${activeCode && plan.code === activeCode ? "active" : ""}${alerted(plan, stats) ? " alerted" : ""}`} onClick={() => onOpen(plan.id)}>
+                  <td>{plan.name}<div className="hint">{lotLabel(plan)} · {plan.asset_label}{holders?.length ? ` · ${holders.map((holder) => holder.username).join("、")}` : ""}</div></td>
                   <td className="num">{shares(plan.view.shares)}</td>
                   <td className="num">{px(plan.view.c)}</td>
                   <td className="num">{px(stats.price)}</td>
@@ -480,6 +495,26 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
           </table>
         </div>
         {rows.length === 0 ? <p className="hint">{emptyHint || "还没有持仓。"}</p> : null}
+        {closed && closed.length ? (
+          <div className="table-wrap">
+            <h3>已清仓</h3>
+            <table className="board">
+              <thead>
+                <tr><th>仓位</th><th>建仓</th><th>清仓</th><th className="num">已实现盈亏</th></tr>
+              </thead>
+              <tbody>
+                {closed.map(({ plan }) => (
+                  <tr key={plan.id} onClick={() => onOpen(plan.id)}>
+                    <td>{plan.name}<div className="hint">{lotLabel(plan)}</div></td>
+                    <td>{plan.opened_on || "—"}</td>
+                    <td>{plan.closed_on || plan.view.flat_date || "—"}</td>
+                    <td className={`num ${tone(plan.view.realized_pnl)}`}>{money(plan.view.realized_pnl)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
       </Fold>
       {rows.some((row) => row.live.price != null && row.plan.view.shares > 0) ? (
         <Fold title="模拟" open={false}>
@@ -1069,8 +1104,12 @@ function previewMove(
 ): { error: string } | { beforeStock: StockSnap; afterStock: StockSnap; beforeBook: BookTotals; afterBook: BookTotals } {
   const code = positionCode(input.code);
   if (!code) return { error: "先填股票代码" };
-  const listed = rows.find((row) => sameCode(row.plan.code, code)) || null;
-  const base = current && sameCode(current.code, code) ? current : listed?.plan || null;
+  const listed = (current && sameCode(current.code, code) ? rows.find((row) => row.plan.id === current.id) : null)
+    || rows.find((row) => sameCode(row.plan.code, code) && row.plan.view.shares > 0)
+    || rows.find((row) => sameCode(row.plan.code, code))
+    || null;
+  const selected = current && sameCode(current.code, code) ? current : listed?.plan || null;
+  const base = input.side === "buy" && (!selected || selected.view.shares <= 0) ? null : selected;
   if (input.side === "sell" && (!base || input.qty > base.view.shares + 0.001)) return { error: "不能卖出超过持仓的数量" };
   const held = base?.view.shares ?? 0;
   const cost = base?.view.c ?? null;
@@ -1210,7 +1249,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   const [code, setCode] = useState(plan?.code || gate.draft?.code || "");
   const [asset, setAsset] = useState(plan?.asset_type || "large_cap");
   const [side, setSide] = useState("buy");
-  const [day, setDay] = useState(gate.asOf);
+  const [day, setDay] = useState(gate.snap.account.last_trading_day || gate.asOf);
   const [price, setPrice] = useState("");
   const [qty, setQty] = useState("");
   const [saving, setSaving] = useState(false);
@@ -1223,6 +1262,11 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   const pause = view?.c == null ? null : view.c * params.p0_pause;
   const cancel = view?.c == null ? null : view.c * params.p0_cancel;
   const bookAssets = cash + rows.reduce((sum, item) => sum + (item.live.value || 0), 0);
+  const heldRow = rows.find((row) => sameCode(row.plan.code, positionCode(plan?.code || code)) && row.plan.view.shares > 0) || null;
+  const canSell = Boolean((plan && plan.view.shares > 0) || heldRow);
+  const dayOk = isTradingDay(day, gate.snap.account.closed_days);
+  const [alertProfit, setAlertProfit] = useState(plan?.alert_profit_own ? String(Number(plan.alert_profit_own) * 100) : "");
+  const [alertLoss, setAlertLoss] = useState(plan?.alert_loss_own ? String(Number(plan.alert_loss_own) * 100) : "");
 
   useEffect(() => {
     if (gate.draft && !plan) gate.setDraft(null);
@@ -1254,6 +1298,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           shares: extra.shares,
           source: gate.quoteSource,
           owner_id: owner,
+          plan_id: plan?.id ?? heldRow?.plan.id ?? null,
         }),
       });
       gate.report("");
@@ -1316,6 +1361,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
         <section className="card">
           <div className="symbol-bar">
             <h2 className="symbol-title"><strong>{plan?.code}</strong><span>{plan?.name}</span></h2>
+            {plan ? <p className="hint">{lotLabel(plan)}</p> : null}
             <RefreshControl refreshMs={refreshMs} onRefresh={onRefresh} />
           </div>
           <div className="metrics">
@@ -1361,12 +1407,13 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           <label>方向
             <select value={side} onChange={(event) => setSide(event.target.value)}>
               <option value="buy">买入</option>
-              <option value="sell" disabled={!plan}>卖出</option>
+              <option value="sell" disabled={!canSell}>卖出</option>
             </select>
           </label>
           <label>价格<input value={price} onChange={(event) => setPrice(event.target.value)} /></label>
           <label>数量<input value={qty} onChange={(event) => setQty(event.target.value)} /></label>
         </div>
+        {dayOk ? null : <p className="hint">该日不是沪深交易日，请改到交易日再记录。</p>}
         <PreviewPanel preview={preview} side={side === "sell" ? "卖出" : "买入"} price={tradePrice} qty={tradeQty} name={name || plan?.code || code} units={units} factor={factor} />
         <div className="row">
           <button className="btn secondary" type="button" onClick={async () => {
@@ -1379,7 +1426,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
               gate.report(error);
             }
           }}>用行情填价格</button>
-          <button className="btn" disabled={saving || !ready || !price || !qty} onClick={() => send("trade", { price: Number(price), shares: Number(qty) })}>记录成交</button>
+          <button className="btn" disabled={saving || !ready || !price || !qty || !dayOk || (side === "sell" && !canSell)} onClick={() => send("trade", { price: Number(price), shares: Number(qty) })}>记录成交</button>
           {plan ? <button className="btn secondary" disabled={saving || !price} onClick={() => send("price", { price: Number(price) })}>只更新现价</button> : null}
         </div>
         <p className="hint">名称由代码向行情匹配，代码是唯一键。单位成本按剩余股数移动加权，卖出只结转成本，不把卖出金额扣进成本。分红和送转按前复权调整除权日之前的成交，现价仍用行情。填好价格和数量后先看模拟，再记录成交。</p>
@@ -1412,7 +1459,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
                 ) : (
                   <tr key={fill.id}>
                     <td>{fill.trade_date}</td>
-                    <td className={fill.side === "buy" ? "rise" : "fall"}>{fill.side === "buy" ? "买入" : "卖出"}</td>
+                    <td className={fill.side === "buy" ? "rise" : "fall"}>{fill.side === "buy" ? "买入" : "卖出"}{fill.backfill ? " · 历史补记" : ""}</td>
                     <td className="num">{px(fill.price)}</td>
                     <td className="num">{shares(fill.shares)}</td>
                     <td className="num">{money(fill.amount)}</td>
@@ -1426,6 +1473,41 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
             </table>
           </div>
           {plan.fills.length === 0 ? <p className="hint">还没有成交。</p> : null}
+        </section>
+      ) : null}
+
+      {plan ? (
+        <section className="card stack">
+          <h2>这只的盈亏提示</h2>
+          <p className="hint">空着就用规则页的默认幅度。填 0 表示这只不提示。相对建仓成本。</p>
+          <div className="grid">
+            <label>盈利达到（%）
+              <input value={alertProfit} onChange={(event) => setAlertProfit(event.target.value)} placeholder={params.pnl_alert_profit ? String(params.pnl_alert_profit * 100) : "默认"} />
+            </label>
+            <label>亏损达到（%）
+              <input value={alertLoss} onChange={(event) => setAlertLoss(event.target.value)} placeholder={params.pnl_alert_loss ? String(params.pnl_alert_loss * 100) : "默认"} />
+            </label>
+          </div>
+          <button className="btn secondary" type="button" disabled={saving} onClick={async () => {
+            setSaving(true);
+            try {
+              await api("/api/positions/alert", {
+                method: "POST",
+                body: JSON.stringify({
+                  code: plan.code,
+                  alert_profit: alertProfit.trim() === "" ? "" : String(Number(alertProfit) / 100),
+                  alert_loss: alertLoss.trim() === "" ? "" : String(Number(alertLoss) / 100),
+                  owner_id: owner,
+                }),
+              });
+              gate.report("");
+              await reload();
+            } catch (error) {
+              gate.report(error);
+            } finally {
+              setSaving(false);
+            }
+          }}>保存提示</button>
         </section>
       ) : null}
 
@@ -1681,6 +1763,9 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const cost = plan.view.c;
   const held = plan.view.shares;
   const price = quote ?? plan.view.last_price;
+  if (held <= 0) {
+    return { price, value: 0, pnl: plan.view.realized_pnl, swing: null, drawdown: null };
+  }
   const high = price == null ? plan.view.h : Math.max(plan.view.h ?? price, price);
   let anchor = plan.view.r ?? cost;
   if (cost != null && high != null && high >= cost * anchorMultiple) anchor = high;
@@ -1689,6 +1774,37 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const pnl = price != null && cost != null ? (price - cost) * held : null;
   const swing = price != null && cost ? price / cost - 1 : null;
   return { price, value, pnl, swing, drawdown };
+}
+
+function lotLabel(plan: Plan) {
+  const opened = plan.opened_on || plan.fills[0]?.trade_date || "未建仓";
+  const closed = plan.closed_on || plan.view.flat_date;
+  return closed ? `${plan.code} · 建仓 ${opened} · 清仓 ${closed}` : `${plan.code} · 建仓 ${opened}`;
+}
+
+function alerted(plan: Plan, stats: Live) {
+  if (stats.swing == null || plan.view.shares <= 0) return false;
+  if ((plan.alert_profit || 0) > 0 && stats.swing >= plan.alert_profit) return true;
+  if ((plan.alert_loss || 0) > 0 && stats.swing <= -plan.alert_loss) return true;
+  return false;
+}
+
+function pnlAlerts(rows: Row[]) {
+  return rows.flatMap((row) => {
+    if (!alerted(row.plan, row.live) || row.live.swing == null) return [];
+    const swing = row.live.swing;
+    if ((row.plan.alert_profit || 0) > 0 && swing >= row.plan.alert_profit) {
+      return [`${lotLabel(row.plan)} 相对成本盈利 ${pct(swing)}，达到 ${pct(row.plan.alert_profit)}`];
+    }
+    return [`${lotLabel(row.plan)} 相对成本亏损 ${pct(swing)}，达到 ${pct(row.plan.alert_loss)}`];
+  });
+}
+
+function isTradingDay(day: string, closed: string[] | undefined) {
+  const [year, month, date] = day.split("-").map(Number);
+  if (!year || !month || !date) return false;
+  const weekday = new Date(year, month - 1, date).getDay();
+  return weekday !== 0 && weekday !== 6 && !(closed || []).includes(day);
 }
 
 function codeKey(code: string) {

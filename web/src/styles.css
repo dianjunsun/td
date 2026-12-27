@@ -143,6 +143,7 @@ th.sort.active .sort-btn { color: var(--ink); }
 .actions { display: flex; flex-direction: column; gap: 8px; }
 .action { border-left: 4px solid var(--info); }
 .action.danger { border-left-color: var(--sell); background: var(--danger-bg); }
+tr.alerted td { background: var(--danger-bg); }
 .action.warn { border-left-color: var(--warn); background: var(--warn-bg); }
 .action.plan { border-left-color: var(--buy); background: var(--plan-bg); }
 .action.info { border-left-color: var(--info); background: var(--info-bg); }

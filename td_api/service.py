@@ -8,12 +8,12 @@ from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from td_core.actions import build_actions
-from td_core.calendar import add_trading_days, calendar_warning, is_trading_day
+from td_core.calendar import add_trading_days, calendar_warning, closed_days, is_trading_day, previous_trading_day
 from td_core.handbook import HANDBOOK
 from td_core.num import money, px, store_decimal
 from td_core.quotes import QuoteError, normalize
 from td_core.params import RuleParams, pct_text, ratio_text
-from td_core.portfolio import Corp, Lot, Mark, PositionView, blocks_new_plan, build_position, carrying_cost, entitled_shares, forward_adjust
+from td_core.portfolio import Corp, Lot, Mark, PositionView, _factor, blocks_new_plan, build_position, carrying_cost, entitled_shares, forward_adjust
 from td_core.rules import (
     ASSET_CAPS,
     ASSET_LABELS,
@@ -211,7 +211,8 @@ class Service:
     def snapshot(self, as_of: date | None = None) -> dict:
         day = as_of or today_sh()
         with self.db.session() as conn:
-            self._unify_plans(conn)
+            self._split_round_trips(conn)
+            self._merge_open_lots(conn)
             bundle = self._bundle(conn, day)
             weekly = [
                 dict(row)
@@ -499,8 +500,86 @@ class Service:
             conn.execute("UPDATE account SET cash = ? WHERE id = 1", (store_decimal(cash),))
             return {"id": cursor.lastrowid}
 
-    def _unify_plans(self, conn, instrument_id: int | None = None) -> None:
-        """同一只股票只留最早的一笔仓位，把后来拆出去的成交和现价并回去。"""
+    def _split_round_trips(self, conn, instrument_id: int | None = None) -> None:
+        """清仓后再买入，拆成新的一笔仓位。同一笔里的加减仓仍留在原仓位。"""
+        sql = "SELECT * FROM plans"
+        params: tuple = ()
+        if instrument_id is not None:
+            sql += " WHERE instrument_id = ?"
+            params = (instrument_id,)
+        sql += " ORDER BY id"
+        corps_by: dict[int, list[Corp]] = {}
+        for row in conn.execute("SELECT * FROM corporate_actions"):
+            corps_by.setdefault(row["instrument_id"], []).append(
+                Corp(date.fromisoformat(row["action_date"]), dec(row["price_factor"]), dec(row["share_factor"]))
+            )
+        for plan in [dict(row) for row in conn.execute(sql, params)]:
+            fills = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM fills WHERE plan_id = ? ORDER BY trade_date, id",
+                    (plan["id"],),
+                )
+            ]
+            if len(fills) < 2:
+                continue
+            corps = corps_by.get(plan["instrument_id"], [])
+            groups: list[list[dict]] = []
+            current: list[dict] = []
+            held = Decimal("0")
+            for row in fills:
+                _price_factor, share_factor = _factor(date.fromisoformat(row["trade_date"]), corps)
+                qty = dec(row["shares"]) * share_factor
+                if row["side"] == "buy" and held <= Decimal("0.0001") and current:
+                    groups.append(current)
+                    current = []
+                current.append(row)
+                held = held + qty if row["side"] == "buy" else held - qty
+                if held <= Decimal("0.0001"):
+                    held = Decimal("0")
+            if current:
+                groups.append(current)
+            if len(groups) < 2:
+                continue
+            plan_ids = [plan["id"]]
+            for group in groups[1:]:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO plans (
+                      instrument_id, thesis, catalyst, risks_json, invalidation, horizon,
+                      regime_snapshot, w_approved, w_max, entry_days, reference_price,
+                      liquidity_ok, industry_ok, fundamental_ok, new_fact, created_at
+                    )
+                    SELECT instrument_id, thesis, catalyst, risks_json, invalidation, horizon,
+                           regime_snapshot, w_approved, w_max, entry_days, reference_price,
+                           liquidity_ok, industry_ok, fundamental_ok, new_fact, created_at
+                    FROM plans WHERE id = ?
+                    """,
+                    (plan["id"],),
+                )
+                new_id = cursor.lastrowid
+                plan_ids.append(new_id)
+                for fill in group:
+                    conn.execute("UPDATE fills SET plan_id = ? WHERE id = ?", (new_id, fill["id"]))
+            starts = [group[0]["trade_date"] for group in groups]
+            for mark in conn.execute("SELECT id, trade_date FROM marks WHERE plan_id = ?", (plan["id"],)):
+                owner = plan_ids[0]
+                for index, start in enumerate(starts):
+                    if mark["trade_date"] >= start:
+                        owner = plan_ids[index]
+                if owner != plan["id"]:
+                    conn.execute("UPDATE marks SET plan_id = ? WHERE id = ?", (owner, mark["id"]))
+
+    def _held_on_plan(self, conn, plan_id: int) -> Decimal:
+        fills = [dict(row) for row in conn.execute("SELECT * FROM fills WHERE plan_id = ? ORDER BY trade_date, id", (plan_id,))]
+        held = Decimal("0")
+        for row in fills:
+            qty = dec(row["shares"])
+            held = held + qty if row["side"] == "buy" else held - qty
+        return held
+
+    def _merge_open_lots(self, conn, instrument_id: int | None = None) -> None:
+        """同一只股票同时还有两笔未清仓时，并回最早的那一笔。清仓后再买的新仓位不并。"""
         sql = "SELECT id, instrument_id FROM plans"
         params: tuple = ()
         if instrument_id is not None:
@@ -511,9 +590,10 @@ class Service:
         for row in conn.execute(sql, params):
             grouped.setdefault(row["instrument_id"], []).append(row["id"])
         for ids in grouped.values():
-            if len(ids) < 2:
+            open_ids = [plan_id for plan_id in ids if self._held_on_plan(conn, plan_id) > Decimal("0.0001")]
+            if len(open_ids) < 2:
                 continue
-            keep, *extras = ids
+            keep, *extras = open_ids
             for extra in extras:
                 conn.execute("UPDATE fills SET plan_id = ? WHERE plan_id = ?", (keep, extra))
                 conn.execute("UPDATE marks SET plan_id = ? WHERE plan_id = ?", (keep, extra))
@@ -575,7 +655,8 @@ class Service:
                 )
             if action == "type":
                 return {"instrument_id": instrument["id"]}
-            self._unify_plans(conn, instrument["id"])
+            self._split_round_trips(conn, instrument["id"])
+            self._merge_open_lots(conn, instrument["id"])
             bundle = self._bundle(conn, day)
             matched = [
                 (plan, view)
@@ -583,7 +664,24 @@ class Service:
                 if inst["id"] == instrument["id"]
             ]
             held = [item for item in matched if item[1].shares > 0]
-            chosen = held[-1] if held else (matched[-1] if matched else None)
+            requested = None
+            if data.get("plan_id") not in (None, "", 0, "0"):
+                wanted = int(data["plan_id"])
+                requested = next((item for item in matched if item[0]["id"] == wanted), None)
+                if requested is None:
+                    raise ServiceError("找不到这笔仓位")
+            if action == "price":
+                chosen = requested if requested and requested[1].shares > 0 else (held[-1] if held else None)
+            elif action == "trade" and side == "sell":
+                if requested is not None and requested[1].shares <= 0:
+                    raise ServiceError("这笔已经清仓，不能再卖")
+                chosen = requested if requested and requested[1].shares > 0 else (held[-1] if held else None)
+            elif data.get("new_lot"):
+                chosen = None
+            elif requested is not None and requested[1].shares > 0:
+                chosen = requested
+            else:
+                chosen = held[-1] if held else None
             plan = chosen[0] if chosen else None
             view = chosen[1] if chosen else None
             if action == "price" and (view is None or view.shares <= 0):
@@ -625,15 +723,17 @@ class Service:
                 )
                 plan = {"id": cursor.lastrowid}
             shown = name or instrument["name"]
+            backfill = bool(data.get("backfill"))
             if action == "trade":
                 amount = money(price * shares)
-                cash = money(dec(bundle["account"]["cash"]) + (amount if side == "sell" else -amount))
+                if not backfill:
+                    cash = money(dec(bundle["account"]["cash"]) + (amount if side == "sell" else -amount))
                 cursor = conn.execute(
                     """
                     INSERT INTO fills (
                       plan_id, side, trade_date, session, price, shares, amount, vwap, reason,
-                      slippage, off_rule, off_rule_reason, note, created_at
-                    ) VALUES (?, ?, ?, 'am', ?, ?, ?, NULL, ?, NULL, 0, '', '', ?)
+                      slippage, off_rule, off_rule_reason, note, created_at, backfill
+                    ) VALUES (?, ?, ?, 'am', ?, ?, ?, NULL, ?, NULL, 0, '', ?, ?, ?)
                     """,
                     (
                         plan["id"],
@@ -643,12 +743,16 @@ class Service:
                         store_decimal(shares),
                         store_decimal(amount),
                         "entry" if side == "buy" else "manual",
+                        "历史补记，不改当前现金" if backfill else "",
                         now_iso(),
+                        1 if backfill else 0,
                     ),
                 )
-                conn.execute("UPDATE account SET cash = ? WHERE id = 1", (store_decimal(cash),))
+                if not backfill:
+                    conn.execute("UPDATE account SET cash = ? WHERE id = 1", (store_decimal(cash),))
                 verb = "买入" if side == "buy" else "卖出"
-                self._log(conn, actor, "记入", code, shown, f"{verb} {shares} 股 @ {price}", cursor.lastrowid, subject=f"{verb}单只股票")
+                prefix = "历史补记" if backfill else ""
+                self._log(conn, actor, "记入", code, shown, f"{prefix}{verb} {shares} 股 @ {price}", cursor.lastrowid, subject=f"{verb}单只股票")
             conn.execute(
                 """
                 INSERT INTO marks (plan_id, trade_date, price, source, kind, note, created_at)
@@ -678,8 +782,9 @@ class Service:
                 proposed.append(item)
             if held_shares(proposed) < -Decimal("0.01"):
                 raise ServiceError("修改后卖出会超过持仓")
-            self._cash_effect(conn, row["side"], dec(row["amount"]), reverse=True)
-            self._cash_effect(conn, side, amount)
+            if not row["backfill"]:
+                self._cash_effect(conn, row["side"], dec(row["amount"]), reverse=True)
+                self._cash_effect(conn, side, amount)
             conn.execute(
                 """
                 UPDATE fills
@@ -712,7 +817,8 @@ class Service:
             remaining = [item for item in fills if item["id"] != fill_id]
             if held_shares(remaining) < -Decimal("0.01"):
                 raise ServiceError("撤回后卖出会超过持仓")
-            self._cash_effect(conn, row["side"], dec(row["amount"]), reverse=True)
+            if not row["backfill"]:
+                self._cash_effect(conn, row["side"], dec(row["amount"]), reverse=True)
             conn.execute("DELETE FROM fills WHERE id = ?", (fill_id,))
             verb = "买入" if row["side"] == "buy" else "卖出"
             self._log(
@@ -721,6 +827,81 @@ class Service:
                 None,
                 subject=f"{verb}单只股票",
             )
+        return {"ok": True}
+
+    def record_history(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        """补记录入系统前的成交。当前现金已经包含这些结果，所以不再改现金。"""
+        fills = data.get("fills") or []
+        if not fills:
+            raise ServiceError("先填历史成交")
+        ordered = sorted(fills, key=lambda item: (item.get("trade_date") or "", 0 if item.get("side") == "buy" else 1))
+        plan_id = None
+        for index, fill in enumerate(ordered):
+            payload = {
+                "code": data.get("code"),
+                "name": data.get("name"),
+                "asset_type": data.get("asset_type") or "large_cap",
+                "action": "trade",
+                "side": fill.get("side"),
+                "trade_date": fill.get("trade_date"),
+                "price": fill.get("price"),
+                "shares": fill.get("shares"),
+                "backfill": True,
+                "new_lot": index == 0,
+                "plan_id": plan_id,
+            }
+            plan_id = self.record_position(payload, actor)["plan_id"]
+        return {"plan_id": plan_id}
+
+    def record_history_pnl(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        day = parse_day(data.get("occurred_on"))
+        amount = money(dec(data.get("amount")))
+        if amount <= 0:
+            raise ServiceError("金额要大于 0")
+        kind = data.get("kind") or "loss"
+        if kind not in ("profit", "loss"):
+            raise ServiceError("历史盈亏只能是盈利或亏损")
+        note = (data.get("note") or "").strip()
+        if len(note) > 200:
+            raise ServiceError("备注不超过 200 个字")
+        delta = amount if kind == "profit" else -amount
+        with self.db.session() as conn:
+            conn.execute(
+                "INSERT INTO history_adjustments (occurred_on, cash_delta, note, created_at) VALUES (?, ?, ?, ?)",
+                (day.isoformat(), store_decimal(delta), note, now_iso()),
+            )
+            label = "历史盈利" if kind == "profit" else "历史亏损"
+            self._log(conn, actor, "记入", "", "", f"{label} {amount}，{day.isoformat()}", subject="历史盈亏")
+            return self._capital_public(conn)
+
+    def withdraw_history_pnl(self, row_id: int, actor: tuple[str, str] = ("", "")) -> dict:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM history_adjustments WHERE id = ?", (row_id,)).fetchone()
+            if row is None:
+                raise ServiceError("找不到这笔历史盈亏")
+            conn.execute("DELETE FROM history_adjustments WHERE id = ?", (row_id,))
+            self._log(conn, actor, "撤回", "", "", f"撤回历史盈亏 {row['cash_delta']}，{row['occurred_on']}", subject="历史盈亏")
+            return self._capital_public(conn)
+
+    def set_stock_alert(self, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        code = position_code(data.get("code") or "")
+        profit = (data.get("alert_profit") or "").strip()
+        loss = (data.get("alert_loss") or "").strip()
+        for label, text in (("盈利提示", profit), ("亏损提示", loss)):
+            if text == "":
+                continue
+            value = dec(text)
+            if value < 0 or value > Decimal("10"):
+                raise ServiceError(f"{label}要在 0 到 1000% 之间")
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM instruments WHERE code = ?", (code,)).fetchone()
+            if row is None:
+                raise ServiceError("还没有这只股票")
+            conn.execute(
+                "UPDATE instruments SET alert_profit = ?, alert_loss = ? WHERE id = ?",
+                (profit, loss, row["id"]),
+            )
+            self._log(conn, actor, "修改", code, row["name"], f"盈亏提示 盈利 {profit or '默认'}，亏损 {loss or '默认'}", subject="修改单只股票")
         return {"ok": True}
 
     def list_activity(self) -> list[dict]:
@@ -891,6 +1072,10 @@ class Service:
             (row["action_date"] + "T09:00:00", dec(row["cash_amount"]))
             for row in conn.execute("SELECT action_date, cash_amount FROM corporate_actions")
         ]
+        history = [
+            (row["occurred_on"] + "T15:00:00", dec(row["cash_delta"]))
+            for row in conn.execute("SELECT occurred_on, cash_delta FROM history_adjustments")
+        ]
 
         def cash_moves(moment: str) -> Decimal:
             total = Decimal("0")
@@ -900,6 +1085,9 @@ class Service:
                 amount = dec(row["amount"])
                 total += amount if row["side"] == "sell" else -amount
             for stamp, amount in dividends:
+                if stamp <= moment:
+                    total += amount
+            for stamp, amount in history:
                 if stamp <= moment:
                     total += amount
             return total
@@ -990,7 +1178,9 @@ class Service:
         trade = money(trade)
         net = money(contributed - withdrawn)
         dividend = money(sum((dec(row["cash_amount"]) for row in conn.execute("SELECT cash_amount FROM corporate_actions")), Decimal("0")))
-        opening = money(cash - net - trade - dividend)
+        history_rows = [dict(row) for row in conn.execute("SELECT * FROM history_adjustments ORDER BY occurred_on DESC, id DESC")]
+        history = money(sum((dec(row["cash_delta"]) for row in history_rows), Decimal("0")))
+        opening = money(cash - net - trade - dividend - history)
         principal = money(opening + net)
         units = self._fund_units(conn, opening)
         contributors = [
@@ -1011,11 +1201,24 @@ class Service:
             "net": num(net, "0.01"),
             "trade_cash": num(trade, "0.01"),
             "dividend": num(dividend, "0.01"),
+            "history_pnl": num(history, "0.01"),
             "opening": num(opening, "0.01"),
             "principal": num(principal, "0.01"),
             "units": num(units, "0.01"),
             "contributors": contributors,
             "flows": public,
+            "history": [
+                {
+                    "id": row["id"],
+                    "occurred_on": row["occurred_on"],
+                    "cash_delta": num(dec(row["cash_delta"]), "0.01"),
+                    "kind": "profit" if dec(row["cash_delta"]) > 0 else "loss",
+                    "kind_label": "历史盈利" if dec(row["cash_delta"]) > 0 else "历史亏损",
+                    "amount": num(abs(dec(row["cash_delta"])), "0.01"),
+                    "note": row["note"],
+                }
+                for row in history_rows
+            ],
         }
 
     def _fill_context(self, conn, fill_id: int) -> tuple[dict, dict, list[dict]]:
@@ -1847,6 +2050,9 @@ class Service:
             "reported_nav": num(dec(account["reported_nav"]), "0.0001") if account["reported_nav"] not in (None, "") else None,
             "reported_system_nav": num(dec(account["reported_system_nav"]), "0.0001") if account["reported_system_nav"] not in (None, "") else None,
             "calendar_warning": calendar_warning(warning_days),
+            "trading_day": is_trading_day(day),
+            "last_trading_day": previous_trading_day(day).isoformat(),
+            "closed_days": closed_days(),
         }
         params = bundle["params"]
         report = quarterly_report(
@@ -1965,7 +2171,14 @@ class Service:
             "note": row["note"],
         }
 
+    def _alert_ratio(self, text, fallback: Decimal) -> Decimal:
+        if text in (None, ""):
+            return fallback
+        return dec(text)
+
     def _public_plan(self, plan, instrument, view: PositionView, fills, marks, nav: Decimal, high: bool, params: RuleParams, corps=None) -> dict:
+        opened_on = fills[0]["trade_date"] if fills else None
+        closed_on = iso(view.flat_date) if view.shares <= 0 else None
         return {
             "id": plan["id"],
             "instrument_id": instrument["id"],
@@ -1998,6 +2211,12 @@ class Service:
             "new_fact": plan["new_fact"],
             "missed_rebound": num(dec(plan["missed_rebound"]), "0.01") if plan["missed_rebound"] not in (None, "") else None,
             "created_at": plan["created_at"],
+            "opened_on": opened_on,
+            "closed_on": closed_on,
+            "alert_profit": num(self._alert_ratio(instrument["alert_profit"] if "alert_profit" in instrument.keys() else "", params.pnl_alert_profit), "0.000001"),
+            "alert_loss": num(self._alert_ratio(instrument["alert_loss"] if "alert_loss" in instrument.keys() else "", params.pnl_alert_loss), "0.000001"),
+            "alert_profit_own": instrument["alert_profit"] if "alert_profit" in instrument.keys() else "",
+            "alert_loss_own": instrument["alert_loss"] if "alert_loss" in instrument.keys() else "",
             "weight": num(view.market_value / nav, "0.000001") if nav > 0 else None,
             "view": self._public_view(view, params),
             "fills": [self._public_fill(row, instrument) for row in fills],
@@ -2085,6 +2304,7 @@ class Service:
             "off_rule": bool(row["off_rule"]),
             "off_rule_reason": row["off_rule_reason"],
             "note": row["note"],
+            "backfill": bool(row["backfill"]) if "backfill" in row.keys() else False,
         }
 
     def _public_instrument(self, row, params: RuleParams) -> dict:
@@ -2099,6 +2319,8 @@ class Service:
             "high_vol": is_high_vol(row["asset_type"], bool(row["high_vol"])),
             "asset_cap": float(params.asset_cap(row["asset_type"])),
             "liquidity_note": row["liquidity_note"],
+            "alert_profit": row["alert_profit"] if "alert_profit" in row.keys() else "",
+            "alert_loss": row["alert_loss"] if "alert_loss" in row.keys() else "",
         }
 
     def _public_quarterly(self, report: dict) -> dict:

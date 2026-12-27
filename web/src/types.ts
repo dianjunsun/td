@@ -72,6 +72,7 @@ export type Fill = {
   off_rule: boolean;
   off_rule_reason: string;
   note: string;
+  backfill?: boolean;
 };
 
 export type Mark = {
@@ -115,6 +116,12 @@ export type Plan = {
   new_fact: string;
   missed_rebound: number | null;
   created_at: string;
+  opened_on: string | null;
+  closed_on: string | null;
+  alert_profit: number;
+  alert_loss: number;
+  alert_profit_own: string;
+  alert_loss_own: string;
   weight: number | null;
   view: View;
   fills: Fill[];
@@ -147,6 +154,8 @@ export type Instrument = {
   high_vol: boolean;
   asset_cap: number;
   liquidity_note: string;
+  alert_profit: string;
+  alert_loss: string;
 };
 
 export type Snapshot = {
@@ -184,6 +193,9 @@ export type Snapshot = {
     reported_nav: number | null;
     reported_system_nav: number | null;
     calendar_warning: string | null;
+    trading_day: boolean;
+    last_trading_day: string;
+    closed_days: string[];
   };
   portfolio: {
     gross_value: number;
@@ -281,6 +293,8 @@ export type RuleParams = {
   sell_tolerance_pct: number;
   min_sample: number;
   off_rule_limit: number;
+  pnl_alert_profit: number;
+  pnl_alert_loss: number;
 };
 
 export type RuleSummary = {
