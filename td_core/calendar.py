@@ -95,6 +95,64 @@ def nth_trading_day_inclusive(start: date, n: int) -> date:
         day += timedelta(days=1)
 
 
+def week_monday(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def trading_days_in_week(monday: date) -> list[date]:
+    start = week_monday(monday)
+    return [start + timedelta(days=offset) for offset in range(7) if is_trading_day(start + timedelta(days=offset))]
+
+
+def trading_week(day: date) -> dict | None:
+    """这一天所在的交易周。周一到周日里至少有一个交易日才算一周。"""
+    monday = week_monday(day)
+    days = trading_days_in_week(monday)
+    if not days:
+        return None
+    return {
+        "week_start": monday.isoformat(),
+        "first_day": days[0].isoformat(),
+        "last_day": days[-1].isoformat(),
+    }
+
+
+def latest_trading_week(day: date) -> dict:
+    cursor = week_monday(day)
+    for _ in range(12):
+        week = trading_week(cursor)
+        if week:
+            return week
+        cursor -= timedelta(days=7)
+    raise ValueError("找不到交易周")
+
+
+def shift_trading_week(week_start: date, steps: int) -> dict:
+    cursor = week_monday(week_start)
+    left = abs(steps)
+    direction = 1 if steps >= 0 else -1
+    while left > 0:
+        cursor += timedelta(days=7 * direction)
+        if trading_week(cursor):
+            left -= 1
+    week = trading_week(cursor)
+    if week is None:
+        raise ValueError("找不到交易周")
+    return week
+
+
+def recent_trading_weeks(day: date, count: int = 26) -> list[dict]:
+    weeks = []
+    cursor = latest_trading_week(day)["week_start"]
+    monday = date.fromisoformat(cursor)
+    while len(weeks) < count:
+        week = trading_week(monday)
+        if week:
+            weeks.append(week)
+        monday -= timedelta(days=7)
+    return weeks
+
+
 def closed_days() -> list[str]:
     return sorted(day.isoformat() for day in _CLOSED)
 

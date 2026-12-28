@@ -17,7 +17,7 @@ type Item = {
 };
 
 const OPERATIONS = ["记入", "修改", "撤回"];
-const SUBJECTS = ["买入单只股票", "卖出单只股票", "修改单只股票", "出资", "撤资", "分红送转", "修正净值", "历史盈亏"];
+const SUBJECTS = ["买入单只股票", "卖出单只股票", "修改单只股票", "出资", "撤资", "分红送转", "修正净值", "历史盈亏", "周结论"];
 
 export function ActivityPage({ gate }: { gate: Gate }) {
   const [items, setItems] = useState<Item[]>([]);
@@ -74,7 +74,7 @@ export function ActivityPage({ gate }: { gate: Gate }) {
       <h2>操作记录</h2>
       <p className="hint">
         {admin ? "你是管理员，这里是所有人的记录。其他人只能看到并操作自己的。" : "这里只显示你自己的记录。"}
-        操作是记入、修改或撤回。对象是买入或卖出单只股票，出资、撤资，以及分红送转。
+        操作是记入、修改或撤回。对象是买入或卖出单只股票，出资、撤资，分红送转，以及周结论。
       </p>
       <div className="filters">
         <label>从<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>

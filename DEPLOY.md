@@ -219,7 +219,7 @@ sudo systemctl restart td
 
 ## 8. 备份、迁移和恢复
 
-每个备份包里有两样东西：`/opt/td/data/users/*.db` 里每个用户的账本，以及 Redis 中 `td:` 开头的键（用户名、密码哈希、登录会话、股票名称缓存）。可选地带上 `data/td.db`。别的 Redis 数据不会放进包里，恢复时也不会删掉。
+每个备份包里有两样东西：`/opt/td/data/users/*.db` 里每个用户的账本，以及 Redis 中 `td:` 开头的键（用户名、密码哈希、登录会话、股票名称缓存）。周结论的文字和图片都存在这份账本里，所以会一起备份。可选地带上 `data/td.db`。别的 Redis 数据不会放进包里，恢复时也不会删掉。
 
 ### 在阿里云拿到 Bucket 和 AccessKey
 

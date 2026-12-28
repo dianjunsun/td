@@ -35,6 +35,24 @@ export function clearAuth() {
   localStorage.removeItem(ADMIN_KEY);
 }
 
+export async function apiBlob(path: string): Promise<Blob> {
+  const headers = new Headers();
+  const token = authToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(path, { headers });
+  if (!response.ok) {
+    let message = "请求失败";
+    try {
+      const data = JSON.parse(await response.text());
+      if (typeof data?.detail === "string") message = data.detail;
+    } catch {
+      /* 图片接口失败时不一定是 JSON */
+    }
+    throw new ApiError(response.status, message);
+  }
+  return response.blob();
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("Content-Type", "application/json");

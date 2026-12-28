@@ -304,12 +304,23 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .login .btn { width: 100%; }
 .login h1 { margin: 0; font-family: "Iowan Old Style", "Songti SC", serif; font-size: 28px; }
 .nav-quiet { background: transparent; color: var(--side-dim); border: 0; padding: 4px 0; text-align: left; }
+.weekly { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.week-list { display: flex; flex-direction: column; gap: 6px; max-height: 70vh; overflow: auto; }
+.week-item { text-align: left; background: white; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.week-item span { color: var(--muted); font-size: 12px; }
+.week-item.active { border-color: #2a3b33; background: #e7f3ec; }
+.drop { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.drop .btn { position: relative; overflow: hidden; }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.shots figure { margin: 0; background: white; border: 1px solid var(--line); border-radius: 10px; padding: 8px; }
+.shots img { width: 100%; max-height: 240px; object-fit: contain; background: #f3eee3; border-radius: 8px; }
+.shots figcaption { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-top: 8px; font-size: 12px; }
 .tabbar { display: none; }
 .board td { min-width: 64px; }
 .board td:first-child { min-width: 88px; }
 
 @media (max-width: 900px) {
-  .market, .book, .book.solo { grid-template-columns: 1fr; }
+  .market, .book, .book.solo, .weekly { grid-template-columns: 1fr; }
   .preview-grid { grid-template-columns: 1fr; }
 }
 
@@ -339,7 +350,7 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
   .row .btn { flex: 1 1 140px; }
   .tabbar {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     position: fixed;
     left: 0;
     right: 0;
@@ -356,7 +367,7 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
     border-radius: 8px;
     min-height: 44px;
     padding: 0 2px;
-    font-size: 13px;
+    font-size: 12px;
   }
   .tabbar button.active { background: #2a3b33; color: var(--side-ink); }
   input, select, textarea { font-size: 16px; }

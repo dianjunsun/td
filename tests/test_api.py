@@ -791,6 +791,47 @@ def test_sell_on_a_closed_day_is_rejected_and_open_lot_can_sell(client):
     assert snap["account"]["last_trading_day"] == "2026-12-25"
 
 
+PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def test_trading_week_uses_the_first_and_last_session():
+    from datetime import date
+    from td_core.calendar import latest_trading_week, trading_week
+
+    week = trading_week(date(2026, 12, 28))
+    assert week == {"week_start": "2026-12-28", "first_day": "2026-12-28", "last_day": "2026-12-31"}
+    holiday = trading_week(date(2026, 10, 1))
+    assert holiday == {"week_start": "2026-09-28", "first_day": "2026-09-28", "last_day": "2026-09-30"}
+    assert latest_trading_week(date(2026, 10, 1))["week_start"] == "2026-09-28"
+    assert latest_trading_week(date(2026, 12, 27))["week_start"] == "2026-12-21"
+
+
+def test_weekly_conclusion_keeps_text_and_image(client):
+    listed = client.get("/api/weekly", params={"as_of": "2026-12-28"}).json()
+    assert listed["current"]["week_start"] == "2026-12-28"
+    saved = client.put("/api/weekly/2026-12-30", json={"body": "这周先看消费，仓位不加。"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["week_start"] == "2026-12-28"
+    assert saved.json()["body"] == "这周先看消费，仓位不加。"
+    pictured = client.post("/api/weekly/2026-12-28/images", json={"filename": "note.png", "data": PNG})
+    assert pictured.status_code == 200, pictured.text
+    image_id = pictured.json()["images"][0]["id"]
+    raw = client.get(f"/api/weekly/images/{image_id}")
+    assert raw.status_code == 200
+    assert raw.headers["content-type"].startswith("image/png")
+    assert raw.content.startswith(b"\x89PNG")
+    again = client.get("/api/weekly/2026-12-28").json()
+    assert again["images"][0]["filename"] == "note.png"
+    cleared = client.delete("/api/weekly/2026-12-28")
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["body"] == ""
+    assert cleared.json()["images"] == []
+    activity = client.get("/api/activity").json()["items"]
+    assert any(item["subject"] == "周结论" and item["action"] == "记入" for item in activity)
+
+
 def test_stock_pnl_alert_can_be_saved(client):
     put_account(client)
     bought = client.post("/api/positions", json={

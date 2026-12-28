@@ -7,6 +7,7 @@ import { CashPage } from "./pages/Cash";
 import { MarketPage } from "./pages/Market";
 import { PositionsPage } from "./pages/Positions";
 import { RulesPage } from "./pages/Rules";
+import { WeeklyPage } from "./pages/Weekly";
 import type { QuoteSource, Snapshot } from "./types";
 
 const TABS = [
@@ -14,6 +15,7 @@ const TABS = [
   ["positions", "仓位"],
   ["cash", "现金"],
   ["rules", "规则"],
+  ["weekly", "周结论"],
   ["activity", "操作记录"],
 ] as const;
 
@@ -170,6 +172,7 @@ export function App() {
         {gate && tab === "positions" ? <PositionsPage gate={gate} /> : null}
         {gate && tab === "cash" ? <CashPage gate={gate} /> : null}
         {gate && tab === "rules" ? <RulesPage gate={gate} /> : null}
+        {gate && tab === "weekly" ? <WeeklyPage gate={gate} /> : null}
         {gate && tab === "activity" ? <ActivityPage gate={gate} /> : null}
         {gate && tab === "account" ? <AccountPage gate={gate} onUser={setUser} onSignedOut={signOut} /> : null}
         {snap ? <p className="foot">{snap.disclaimer}</p> : null}

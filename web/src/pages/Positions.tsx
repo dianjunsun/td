@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import type { Gate } from "../App";
 import { api } from "../api";
-import { ASSETS, money, pct, px, shares, unit } from "../format";
+import { ASSETS, localISO, money, pct, px, shares, unit } from "../format";
 import type { CorpAction, Fill, Listing, Plan, RuleParams, Snapshot } from "../types";
 
 const REFRESH = [3000, 5000, 15000, 30000, 60000, 0] as const;
@@ -19,6 +19,7 @@ type Live = {
   pnl: number | null;
   histPnl: number | null;
   swing: number | null;
+  dayPct: number | null;
   drawdown: number | null;
 };
 
@@ -36,6 +37,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const plans = [...(snap?.plans || [])].filter(hasTrades).sort((a, b) => Number(b.view.shares > 0) - Number(a.view.shares > 0));
   const [selected, setSelected] = useState<number | "new" | `c:${string}` | null>(gate.draft ? "new" : "new");
   const [live, setLive] = useState<Record<string, number>>({});
+  const [dayPct, setDayPct] = useState<Record<string, number | null>>({});
   const [refreshedAt, setRefreshedAt] = useState("");
   const [pulling, setPulling] = useState(false);
   const [refreshMs, setRefreshMs] = useState(storedRefresh);
@@ -82,7 +84,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
   const quotePlans = combined ? foreigns.flatMap((item) => item.snap.plans.filter(hasTrades)) : plans;
   const draftQuote = /^\d{6}$/.test(positionCode(draftCode)) ? positionCode(draftCode) : "";
   const heldCodes = [...new Set([
-    ...quotePlans.filter((item) => /^\d{6}$/.test(item.code) && (!combined || item.view.shares > 0)).map((item) => item.code),
+    ...quotePlans.filter((item) => /^\d{6}$/.test(item.code)).map((item) => item.code),
     draftQuote,
   ].filter(Boolean))].join(",");
   async function fetchQuotes() {
@@ -93,10 +95,13 @@ export function PositionsPage({ gate }: { gate: Gate }) {
       body: JSON.stringify({ source: gate.quoteSource, codes }),
     });
     const next: Record<string, number> = {};
+    const moves: Record<string, number | null> = {};
     quotes.forEach((item) => {
       if (item.price != null) next[item.code] = item.price;
+      moves[item.code] = dayMove(item);
     });
     setLive(next);
+    setDayPct(moves);
     setRefreshedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
   }
   useEffect(() => {
@@ -206,19 +211,20 @@ export function PositionsPage({ gate }: { gate: Gate }) {
     const current = plans.find((item) => item.id === selected);
     if (current && current.view.shares <= 0 && !showClosed(current)) setSelected("new");
   }, [selected, plans, showHistory, historyPeriod, historyFrom, historyTo, gate.asOf]);
-  const merged = combined ? mergeBooks(foreigns, live) : null;
+  const merged = combined ? mergeBooks(foreigns, live, dayPct) : null;
   const bookPlans = combined ? foreigns.flatMap((item) => item.snap.plans.filter(hasTrades)) : plans;
   const rows = merged
     ? merged.rows.map((row) => ({ ...row, live: { ...row.live, histPnl: combinedHistoryPnl(row.plan.code, foreigns, live) } }))
-    : open.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple) }));
+    : open.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple, dayPct) }));
   const allClosedRows: Row[] = combined
     ? foreigns.flatMap((entry) => entry.snap.plans.filter((item) => hasTrades(item) && item.view.shares <= 0).map((item) => ({
       plan: item,
-      live: withHistory(item, entry.snap.plans, live, entry.snap.rule.params.anchor_multiple),
+      live: withHistory(item, entry.snap.plans, live, entry.snap.rule.params.anchor_multiple, dayPct),
       owner: entry.person.username,
       ownerId: entry.person.id,
     })))
-    : closed.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple) }));
+    : closed.map((item) => ({ plan: item, live: withHistory(item, plans, live, params.anchor_multiple, dayPct) }));
+  const moveDay = latestTradingDay(gate.snap.account.closed_days);
   const closedRows = allClosedRows.filter((row) => showClosed(row.plan));
   const historyPnl = combined
     ? sumKnown([...new Set(bookPlans.map((item) => item.code))].map((code) => combinedHistoryPnl(code, foreigns, live)))
@@ -257,6 +263,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
         emptyHint={combined && !foreigns.length ? "正在汇总各账本…" : undefined}
         closed={closedRows}
         periodHint={period.start || period.end ? `当前显示 ${period.start || "最早"} 至 ${period.end || "现在"}。` : ""}
+        moveDay={moveDay}
         realized={allClosedRows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0) + rows.reduce((sum, item) => sum + (item.plan.view.realized_pnl || 0), 0)}
         historyPnl={historyPnl}
         activeCode={activeCode}
@@ -335,6 +342,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>股数</span><b>{shares(item.view.shares)}</b></span>
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
+                <span><span>最近交易日涨幅</span><b className={tone(stats.dayPct)}>{pct(stats.dayPct)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
                 <span><span>修正后市值</span><b>{money(adjustedValue(row, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
@@ -355,13 +363,14 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>建仓</span><b>{openedOn(row.plan) || "—"}</b></span>
                 <span><span>清仓</span><b>{closedOn(row.plan) || "—"}</b></span>
                 <span><span>账本</span><b>{row.owner || "—"}</b></span>
+                <span><span>最近交易日涨幅</span><b className={tone(row.live.dayPct)}>{pct(row.live.dayPct)}</b></span>
                 <span><span>持仓盈亏</span><b>{money(0)}</b></span>
                 <span><span>历史盈亏</span><b className={tone(row.live.histPnl)}>{money(row.live.histPnl)}</b></span>
               </span>
             </button>
           ))}
         </> : listedPlans.map((item) => {
-          const stats = withHistory(item, plans, live, params.anchor_multiple);
+          const stats = withHistory(item, plans, live, params.anchor_multiple, dayPct);
           return (
             <button key={item.id} className={`pick ${plan?.id === item.id ? "active" : ""}`} onClick={() => setSelected(item.id)}>
               <span className="pick-head">
@@ -375,6 +384,7 @@ export function PositionsPage({ gate }: { gate: Gate }) {
                 <span><span>股数</span><b>{shares(item.view.shares)}</b></span>
                 <span><span>成本</span><b>{px(item.view.c)}</b></span>
                 <span><span>现价</span><b>{px(stats.price)}</b></span>
+                <span><span>最近交易日涨幅</span><b className={tone(stats.dayPct)}>{pct(stats.dayPct)}</b></span>
                 <span><span>市值</span><b>{money(stats.value)}</b></span>
                 <span><span>修正后市值</span><b>{money(scaled(stats.value, bookFactor))}</b></span>
                 <span><span>涨跌幅</span><b className={tone(stats.swing)}>{pct(stats.swing)}</b></span>
@@ -408,6 +418,8 @@ export function PositionsPage({ gate }: { gate: Gate }) {
           units={account?.units ?? account?.principal ?? 0}
           factor={account?.nav_factor && account.nav_factor > 0 ? account.nav_factor : 1}
           quotes={live}
+          dayPct={dayPct}
+          moveDay={moveDay}
           anchorMultiple={params.anchor_multiple}
           onDraftCode={setDraftCode}
         />
@@ -426,13 +438,14 @@ type Holder = {
   factor: number;
 };
 type Row = { plan: Plan; live: Live; holders?: Holder[]; owner?: string; ownerId?: string };
-type SortKey = "value" | "adjValue" | "pnl" | "histPnl" | "swing" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
+type SortKey = "value" | "adjValue" | "pnl" | "histPnl" | "swing" | "dayPct" | "shares" | "cost" | "price" | "costWeight" | "assetWeight";
 
-function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, closed, periodHint, realized, historyPnl, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen, onOpenClosed }: {
+function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source, pulling, combined, regimeNote, bookCount, admin, emptyHint, closed, periodHint, moveDay, realized, historyPnl, activeCode, onRefresh, onUpdate, onOpenCash, onReport, onClear, reporting, onOpen, onOpenClosed }: {
   rows: Row[];
   parts?: Row[];
   closed?: Row[];
   periodHint?: string;
+  moveDay?: string;
   realized?: number;
   historyPnl?: number | null;
   account: Snapshot["account"] | null;
@@ -573,7 +586,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
             ，上限 {pct(params.high_vol_group_cap)}。
           </p>
         ) : null}
-        <p className="hint">{refreshText(refreshMs, source, refreshedAt)}{combined ? "点进某一只，看各人分别持有多少。" : "点进某一只看成交。"}成本占比和占总资产按系统总资产。修正后市值是这只市值乘修正系数。单位成本按剩余股数移动加权：卖出只结转当时的单位成本，不把卖出金额从成本里扣掉；清仓后再买入按新成交重算。</p>
+        <p className="hint">{refreshText(refreshMs, source, refreshedAt)}{combined ? "点进某一只，看各人分别持有多少。" : "点进某一只看成交。"}最近交易日涨幅按 {moveDay || "最近交易日"}，交易日里跟当天，休市后跟刚结束的交易日。涨跌幅是现价相对买入成本。成本占比和占总资产按系统总资产。修正后市值是这只市值乘修正系数。单位成本按剩余股数移动加权：卖出只结转当时的单位成本，不把卖出金额从成本里扣掉；清仓后再买入按新成交重算。</p>
         <div className="table-wrap">
           <table className="board">
             <thead>
@@ -582,6 +595,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                 <SortHead label="股数" k="shares" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="成本" k="cost" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="现价" k="price" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
+                <SortHead label="最近交易日涨幅" k="dayPct" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="涨跌幅" k="swing" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="持仓盈亏" k="pnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
                 <SortHead label="历史盈亏" k="histPnl" sortKey={sortKey} sortDir={sortDir} onSort={toggle} />
@@ -598,6 +612,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                   <td className="num">{shares(plan.view.shares)}</td>
                   <td className="num">{px(plan.view.c)}</td>
                   <td className="num">{px(stats.price)}</td>
+                  <td className={`num ${tone(stats.dayPct)}`}>{pct(stats.dayPct)}</td>
                   <td className={`num ${tone(stats.swing)}`}>{pct(stats.swing)}</td>
                   <td className={`num ${tone(stats.pnl)}`}>{money(stats.pnl)}</td>
                   <td className={`num ${tone(stats.histPnl)}`}>{money(stats.histPnl)}</td>
@@ -623,6 +638,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                 {combined ? <th>账本</th> : null}
                 <th>建仓</th>
                 <th>清仓</th>
+                <th className="num">最近交易日涨幅</th>
                 <th className="num">持仓盈亏</th>
                 <th className="num">历史盈亏</th>
               </tr>
@@ -634,6 +650,7 @@ function Cockpit({ rows, parts, account, params, refreshMs, refreshedAt, source,
                   {combined ? <td>{row.owner || "—"}</td> : null}
                   <td>{openedOn(row.plan) || "—"}</td>
                   <td>{closedOn(row.plan) || "—"}</td>
+                  <td className={`num ${tone(row.live.dayPct)}`}>{pct(row.live.dayPct)}</td>
                   <td className="num">{money(0)}</td>
                   <td className={`num ${tone(row.live.histPnl)}`}>{money(row.live.histPnl)}</td>
                 </tr>
@@ -745,7 +762,7 @@ function projectRow(row: Row, shock: Shock | undefined, lot: LotSim | undefined,
   const sharesAfter = lot.side === "buy" ? held + qty : held - qty;
   const plan = { ...row.plan, view: { ...row.plan.view, shares: sharesAfter, c: unit } };
   const live = sharesAfter <= 0
-    ? { price: mark, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null }
+    ? { price: mark, value: 0, pnl: 0, histPnl: null, swing: null, dayPct: null, drawdown: null }
     : liveOf(plan, mark ?? undefined, anchor);
   const amount = Math.round(tradePrice * qty * 100) / 100;
   return { row: { ...row, plan, live }, cashDelta: lot.side === "buy" ? -amount : amount, error: "", traded: true };
@@ -1246,14 +1263,14 @@ function previewMove(
     : cost;
   const quote = quotes[code] ?? quotes[input.code.trim()];
   const mark = base ? (quote ?? listed?.live.price ?? base.view.last_price ?? undefined) : (quote ?? input.price);
-  const beforeLive = listed?.live || (base ? liveOf(base, mark, anchor) : { price: null, value: null, pnl: null, histPnl: null, swing: null, drawdown: null });
-  const beforeStock = { shares: held, cost: held > 0 ? cost : null, live: held > 0 ? beforeLive : { price: beforeLive.price, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null } };
+  const beforeLive = listed?.live || (base ? liveOf(base, mark, anchor) : { price: null, value: null, pnl: null, histPnl: null, swing: null, dayPct: null, drawdown: null });
+  const beforeStock = { shares: held, cost: held > 0 ? cost : null, live: held > 0 ? beforeLive : { price: beforeLive.price, value: 0, pnl: 0, histPnl: null, swing: null, dayPct: null, drawdown: null } };
   const afterPlan = {
     ...(base || { code, view: { h: null, r: null, last_price: null, c: null, shares: 0 } }),
     view: { ...(base?.view || { h: null, r: null, last_price: null, c: null, shares: 0 }), shares: heldAfter, c: costAfter },
   } as Plan;
   const afterLive = heldAfter <= 0
-    ? { price: mark ?? null, value: 0, pnl: 0, histPnl: null, swing: null, drawdown: null }
+    ? { price: mark ?? null, value: 0, pnl: 0, histPnl: null, swing: null, dayPct: null, drawdown: null }
     : liveOf(afterPlan, mark, anchor);
   const replaced = rows.flatMap((row) => {
     if (!sameCode(row.plan.code, code)) return [row];
@@ -1355,7 +1372,7 @@ function Compare({ title, after, lines }: { title: string; after?: string; lines
   );
 }
 
-function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, plans, cash, units, factor, quotes, anchorMultiple, onDraftCode }: {
+function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refreshedAt, source, onRefresh, rows, plans, cash, units, factor, quotes, dayPct, moveDay, anchorMultiple, onDraftCode }: {
   gate: Gate;
   plan: Plan | null;
   owner: string;
@@ -1371,6 +1388,8 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   units: number;
   factor: number;
   quotes: Record<string, number>;
+  dayPct: Record<string, number | null>;
+  moveDay: string;
   anchorMultiple: number;
   onDraftCode: (code: string) => void;
 }) {
@@ -1385,7 +1404,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
   const symbol = useSymbol(plan ? "" : code, gate.quoteSource, gate.draft?.name || "");
   const name = plan?.name || symbol.name;
   const view = plan?.view;
-  const stats = plan ? withHistory(plan, plans, quotes, gate.snap.rule.params.anchor_multiple) : null;
+  const stats = plan ? withHistory(plan, plans, quotes, gate.snap.rule.params.anchor_multiple, dayPct) : null;
   const params = gate.snap.rule.params;
   const pause = view?.c == null ? null : view.c * params.p0_pause;
   const cancel = view?.c == null ? null : view.c * params.p0_cancel;
@@ -1499,6 +1518,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
             <div><div className="hint">持仓数量</div><div className="stat">{shares(view.shares)}</div></div>
             <div><div className="hint">建仓成本</div><div className="stat">{px(view.c)}</div></div>
             <div><div className="hint">现价</div><div className="stat">{px(stats.price)}</div></div>
+            <div><div className="hint">最近交易日涨幅</div><div className={`stat ${tone(stats.dayPct)}`}>{pct(stats.dayPct)}</div><div className="hint">{moveDay}</div></div>
             <div><div className="hint">涨跌幅</div><div className={`stat ${tone(stats.swing)}`}>{pct(stats.swing)}</div></div>
             <div><div className="hint">持仓盈亏</div><div className={`stat ${tone(view.shares > 0 ? stats.pnl : 0)}`}>{money(view.shares > 0 ? stats.pnl : 0)}</div><div className="hint">现价相对剩余成本</div></div>
             <div><div className="hint">历史盈亏</div><div className={`stat ${tone(stats.histPnl)}`}>{money(stats.histPnl)}</div><div className="hint">这只股票全部买卖，含已清仓</div></div>
@@ -1510,7 +1530,7 @@ function PositionForm({ gate, plan, owner, reload, quotePrice, refreshMs, refres
           <p className="hint">
             {plan && /^\d{6}$/.test(plan.code) ? refreshText(refreshMs, source, refreshedAt) : "这只没有行情代码，现价用上次记下的价格。"}
             {plan && /^\d{6}$/.test(plan.code) && quotePrice == null && view.last_price != null ? "这轮还没取到，暂时用上次记下的价格。" : ""}
-            容受波动：成本下跌到 {px(pause)} 仍可持有，到 {px(cancel)} 视为超出。涨跌幅是现价相对买入成本。
+            容受波动：成本下跌到 {px(pause)} 仍可持有，到 {px(cancel)} 视为超出。最近交易日涨幅按 {moveDay}。涨跌幅是现价相对买入成本。
           </p>
         </section>
       ) : null}
@@ -1895,7 +1915,7 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const held = plan.view.shares;
   const price = quote ?? plan.view.last_price;
   if (held <= 0) {
-    return { price, value: 0, pnl: 0, histPnl: plan.view.realized_pnl, swing: null, drawdown: null };
+    return { price, value: 0, pnl: 0, histPnl: plan.view.realized_pnl, swing: null, dayPct: null, drawdown: null };
   }
   const high = price == null ? plan.view.h : Math.max(plan.view.h ?? price, price);
   let anchor = plan.view.r ?? cost;
@@ -1904,7 +1924,7 @@ function liveOf(plan: Plan, quote: number | undefined, anchorMultiple: number): 
   const value = price != null ? held * price : null;
   const pnl = price != null && cost != null ? (price - cost) * held : null;
   const swing = price != null && cost ? price / cost - 1 : null;
-  return { price, value, pnl, histPnl: null, swing, drawdown };
+  return { price, value, pnl, histPnl: null, swing, dayPct: null, drawdown };
 }
 
 function lotLifetime(plan: Plan, holdingPnl: number | null) {
@@ -1929,9 +1949,9 @@ function stockHistoryPnl(code: string, plans: Plan[], quote: number | undefined,
   return known ? total + dividend : null;
 }
 
-function withHistory(plan: Plan, plans: Plan[], quotes: Record<string, number>, anchor: number): Live {
+function withHistory(plan: Plan, plans: Plan[], quotes: Record<string, number>, anchor: number, moves: Record<string, number | null> = {}): Live {
   const stats = liveOf(plan, quotes[plan.code], anchor);
-  return { ...stats, histPnl: stockHistoryPnl(plan.code, plans, quotes[plan.code], anchor) };
+  return { ...stats, histPnl: stockHistoryPnl(plan.code, plans, quotes[plan.code], anchor), dayPct: moves[plan.code] ?? null };
 }
 
 function bookHistoryPnl(plans: Plan[], quotes: Record<string, number>, anchor: number) {
@@ -1979,6 +1999,23 @@ function shiftDay(day: string, delta: number) {
   const mm = String(next.getMonth() + 1).padStart(2, "0");
   const dd = String(next.getDate()).padStart(2, "0");
   return `${next.getFullYear()}-${mm}-${dd}`;
+}
+
+function dayMove(item: Listing) {
+  if (item.change_pct != null) return item.change_pct;
+  if (item.price != null && item.prev_close) return item.price / item.prev_close - 1;
+  return null;
+}
+
+function latestTradingDay(closed: string[] | undefined) {
+  const today = localISO();
+  if (isTradingDay(today, closed)) return today;
+  let cursor = today;
+  for (let step = 0; step < 20; step += 1) {
+    cursor = shiftDay(cursor, -1);
+    if (isTradingDay(cursor, closed)) return cursor;
+  }
+  return today;
 }
 
 function lotLabel(plan: Plan) {
@@ -2034,7 +2071,7 @@ function weightedDrawdown(holders: Holder[]) {
   return weight > 0 ? sum / weight : null;
 }
 
-function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
+function mergeBooks(entries: BookSnap[], quotes: Record<string, number>, moves: Record<string, number | null> = {}) {
   const cash = entries.reduce((sum, item) => sum + (item.snap.account.cash || 0), 0);
   const caps = [...new Set(entries.map((item) => item.snap.account.regime_cap))];
   const regimeCap = caps.length === 1 ? caps[0] : null;
@@ -2043,7 +2080,7 @@ function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
   entries.forEach((entry) => {
     entry.snap.plans.forEach((plan) => {
       if (!hasTrades(plan) || plan.view.shares <= 0) return;
-      const stats = withHistory(plan, entry.snap.plans, quotes, entry.snap.rule.params.anchor_multiple);
+      const stats = withHistory(plan, entry.snap.plans, quotes, entry.snap.rule.params.anchor_multiple, moves);
       parts.push({ plan, live: stats });
       const holder: Holder = { username: entry.person.username, ownerId: entry.person.id, planId: plan.id, factor: entry.snap.account.nav_factor > 0 ? entry.snap.account.nav_factor : 1, plan, live: stats };
       byCode.set(plan.code, [...(byCode.get(plan.code) || []), holder]);
@@ -2074,6 +2111,7 @@ function mergeBooks(entries: BookSnap[], quotes: Record<string, number>) {
         pnl,
         histPnl: sumKnown(holders.map((holder) => holder.live.histPnl)),
         swing: pnl == null ? null : rate(pnl, costAmt),
+        dayPct: moves[code] ?? holders.find((holder) => holder.live.dayPct != null)?.live.dayPct ?? null,
         drawdown: weightedDrawdown(holders),
       },
     };
@@ -2099,6 +2137,7 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
               <th className="num">股数</th>
               <th className="num">成本</th>
               <th className="num">现价</th>
+              <th className="num">最近交易日涨幅</th>
               <th className="num">涨跌幅</th>
               <th className="num">持仓盈亏</th>
               <th className="num">历史盈亏</th>
@@ -2114,6 +2153,7 @@ function Holders({ row, onOpen }: { row: Row; onOpen: (ownerId: string, planId: 
                 <td className="num">{shares(holder.plan.view.shares)}</td>
                 <td className="num">{px(holder.plan.view.c)}</td>
                 <td className="num">{px(holder.live.price)}</td>
+                <td className={`num ${tone(holder.live.dayPct)}`}>{pct(holder.live.dayPct)}</td>
                 <td className={`num ${tone(holder.live.swing)}`}>{pct(holder.live.swing)}</td>
                 <td className={`num ${tone(holder.live.pnl)}`}>{money(holder.live.pnl)}</td>
                 <td className={`num ${tone(holder.live.histPnl)}`}>{money(holder.live.histPnl)}</td>

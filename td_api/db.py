@@ -144,6 +144,25 @@ CREATE TABLE IF NOT EXISTS weekly_reviews (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS weekly_conclusions (
+  id INTEGER PRIMARY KEY,
+  week_start TEXT NOT NULL UNIQUE,
+  first_day TEXT NOT NULL,
+  last_day TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS weekly_images (
+  id INTEGER PRIMARY KEY,
+  conclusion_id INTEGER NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rule_notes (
   id INTEGER PRIMARY KEY,
   version TEXT NOT NULL,
@@ -248,6 +267,31 @@ class Database:
                   occurred_on TEXT NOT NULL,
                   cash_delta TEXT NOT NULL,
                   note TEXT NOT NULL DEFAULT '',
+                  created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS weekly_conclusions (
+                  id INTEGER PRIMARY KEY,
+                  week_start TEXT NOT NULL UNIQUE,
+                  first_day TEXT NOT NULL,
+                  last_day TEXT NOT NULL,
+                  body TEXT NOT NULL DEFAULT '',
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS weekly_images (
+                  id INTEGER PRIMARY KEY,
+                  conclusion_id INTEGER NOT NULL,
+                  filename TEXT NOT NULL,
+                  mime TEXT NOT NULL,
+                  data BLOB NOT NULL,
                   created_at TEXT NOT NULL
                 )
                 """

@@ -33,6 +33,34 @@ def _redis():
     return client
 
 
+def test_backup_keeps_weekly_conclusion_images(tmp_path):
+    books = tmp_path / "users"
+    books.mkdir()
+    path = books / "1.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE weekly_conclusions (id INTEGER PRIMARY KEY, week_start TEXT, body TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE weekly_images (id INTEGER PRIMARY KEY, conclusion_id INTEGER, mime TEXT, data BLOB)"
+    )
+    conn.execute("INSERT INTO weekly_conclusions (id, week_start, body) VALUES (1, '2026-12-28', '这周先看消费')")
+    conn.execute(
+        "INSERT INTO weekly_images (id, conclusion_id, mime, data) VALUES (1, 1, 'image/png', ?)",
+        (b"\x89PNG-week",),
+    )
+    conn.commit()
+    conn.close()
+    store = MemoryStore()
+    saved = backup_to(store, books, _redis(), None, "td-backups", keep=14)
+    target = tmp_path / "moved"
+    restore_archive(store.get(saved["key"]), target, fakeredis.FakeRedis(decode_responses=True), tmp_path / "nope.db", force=False)
+    restored = sqlite3.connect(target / "1.db")
+    assert restored.execute("SELECT body FROM weekly_conclusions").fetchone()[0] == "这周先看消费"
+    assert restored.execute("SELECT data FROM weekly_images").fetchone()[0] == b"\x89PNG-week"
+    restored.close()
+
+
 def test_backup_round_trip_moves_books_and_login(tmp_path):
     source_books = tmp_path / "users"
     _book(source_books / "1.db", "991700")

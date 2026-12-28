@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import base64
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from td_core.actions import build_actions
-from td_core.calendar import add_trading_days, calendar_warning, closed_days, is_trading_day, previous_trading_day
+from td_core.calendar import (
+    add_trading_days,
+    calendar_warning,
+    closed_days,
+    is_trading_day,
+    latest_trading_week,
+    previous_trading_day,
+    recent_trading_weeks,
+    trading_week,
+)
 from td_core.handbook import HANDBOOK
 from td_core.num import money, px, store_decimal
 from td_core.quotes import QuoteError, normalize
@@ -123,6 +133,40 @@ def _public_activity(row) -> dict:
 
 
 CAPITAL_KINDS = {"in": "出资", "out": "撤资"}
+IMAGE_LIMIT = 4 * 1024 * 1024
+
+
+def _decode_image(payload: str) -> bytes:
+    text = (payload or "").strip()
+    if "," in text and text.lower().startswith("data:"):
+        text = text.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except Exception as exc:
+        raise ServiceError("图片内容读不出来") from exc
+    if not raw:
+        raise ServiceError("图片是空的")
+    if len(raw) > IMAGE_LIMIT:
+        raise ServiceError("单张图片不能超过 4MB")
+    return raw
+
+
+def _image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _image_name(value: str) -> str:
+    name = (value or "image").strip().replace("\\", "/").split("/")[-1]
+    name = "".join(ch for ch in name if ch.isalnum() or ch in "._- ")[:80].strip()
+    return name or "image"
 
 
 def parse_moment(value: str | None) -> str:
@@ -2404,3 +2448,180 @@ class Service:
             row["reason"],
             row["id"],
         )
+
+    def list_weekly_conclusions(self, as_of: date | None = None) -> dict:
+        day = as_of or today_sh()
+        current = latest_trading_week(day)
+        weeks = {item["week_start"]: {**item, "filled": False, "updated_at": None, "preview": "", "image_count": 0} for item in recent_trading_weeks(day, 26)}
+        with self.db.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.week_start, c.first_day, c.last_day, c.body, c.updated_at,
+                       (SELECT COUNT(*) FROM weekly_images i WHERE i.conclusion_id = c.id) AS image_count
+                FROM weekly_conclusions c
+                ORDER BY c.week_start DESC
+                """
+            ).fetchall()
+        for row in rows:
+            item = weeks.get(row["week_start"]) or {
+                "week_start": row["week_start"],
+                "first_day": row["first_day"],
+                "last_day": row["last_day"],
+            }
+            body = (row["body"] or "").strip()
+            item.update({
+                "filled": bool(body) or int(row["image_count"] or 0) > 0,
+                "updated_at": row["updated_at"],
+                "preview": body[:80],
+                "image_count": int(row["image_count"] or 0),
+            })
+            weeks[row["week_start"]] = item
+        ordered = sorted(weeks.values(), key=lambda item: item["week_start"], reverse=True)
+        return {"current": current, "weeks": ordered}
+
+    def get_weekly_conclusion(self, week_start: str) -> dict:
+        week = self._week_of(week_start)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM weekly_conclusions WHERE week_start = ?", (week["week_start"],)).fetchone()
+            images = []
+            if row is not None:
+                images = [
+                    {"id": item["id"], "filename": item["filename"], "mime": item["mime"], "size": len(item["data"])}
+                    for item in conn.execute(
+                        "SELECT id, filename, mime, data FROM weekly_images WHERE conclusion_id = ? ORDER BY id",
+                        (row["id"],),
+                    )
+                ]
+        return {
+            **week,
+            "body": "" if row is None else row["body"],
+            "updated_at": None if row is None else row["updated_at"],
+            "images": images,
+        }
+
+    def save_weekly_conclusion(self, week_start: str, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        week = self._week_of(week_start)
+        body = (data.get("body") or "").strip()
+        if len(body) > 20000:
+            raise ServiceError("周结论最多 20000 字")
+        stamp = now_iso()
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM weekly_conclusions WHERE week_start = ?", (week["week_start"],)).fetchone()
+            image_count = 0 if row is None else conn.execute(
+                "SELECT COUNT(*) AS n FROM weekly_images WHERE conclusion_id = ?", (row["id"],)
+            ).fetchone()["n"]
+            if not body and image_count == 0:
+                if row is not None:
+                    conn.execute("DELETE FROM weekly_conclusions WHERE id = ?", (row["id"],))
+                    self._log(conn, actor, "撤回", "", "", f"撤回 {week['first_day']} 至 {week['last_day']} 的周结论", subject="周结论")
+                return self.get_weekly_conclusion(week["week_start"])
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO weekly_conclusions (week_start, first_day, last_day, body, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (week["week_start"], week["first_day"], week["last_day"], body, stamp, stamp),
+                )
+                self._log(conn, actor, "记入", "", "", f"记下 {week['first_day']} 至 {week['last_day']} 的周结论", subject="周结论")
+            else:
+                conn.execute(
+                    "UPDATE weekly_conclusions SET body = ?, first_day = ?, last_day = ?, updated_at = ? WHERE id = ?",
+                    (body, week["first_day"], week["last_day"], stamp, row["id"]),
+                )
+                self._log(conn, actor, "修改", "", "", f"修改 {week['first_day']} 至 {week['last_day']} 的周结论", subject="周结论")
+        return self.get_weekly_conclusion(week["week_start"])
+
+    def add_weekly_image(self, week_start: str, data: dict, actor: tuple[str, str] = ("", "")) -> dict:
+        week = self._week_of(week_start)
+        raw = _decode_image(data.get("data") or "")
+        mime = _image_mime(raw)
+        if mime is None:
+            raise ServiceError("图片只能是 JPEG、PNG、WEBP 或 GIF")
+        if len(raw) > 4 * 1024 * 1024:
+            raise ServiceError("单张图片不能超过 4MB")
+        filename = _image_name(data.get("filename") or "image")
+        stamp = now_iso()
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM weekly_conclusions WHERE week_start = ?", (week["week_start"],)).fetchone()
+            if row is None:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO weekly_conclusions (week_start, first_day, last_day, body, created_at, updated_at)
+                    VALUES (?, ?, ?, '', ?, ?)
+                    """,
+                    (week["week_start"], week["first_day"], week["last_day"], stamp, stamp),
+                )
+                conclusion_id = cursor.lastrowid
+                action = "记入"
+            else:
+                conclusion_id = row["id"]
+                action = "修改"
+                count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM weekly_images WHERE conclusion_id = ?", (conclusion_id,)
+                ).fetchone()["n"]
+                if count >= 8:
+                    raise ServiceError("一周最多 8 张图片")
+            conn.execute(
+                """
+                INSERT INTO weekly_images (conclusion_id, filename, mime, data, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (conclusion_id, filename, mime, raw, stamp),
+            )
+            conn.execute("UPDATE weekly_conclusions SET updated_at = ? WHERE id = ?", (stamp, conclusion_id))
+            self._log(conn, actor, action, "", "", f"{week['first_day']} 至 {week['last_day']} 的周结论加上图片", subject="周结论")
+        return self.get_weekly_conclusion(week["week_start"])
+
+    def weekly_image(self, image_id: int) -> tuple[str, bytes]:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT mime, data FROM weekly_images WHERE id = ?", (image_id,)).fetchone()
+        if row is None:
+            raise ServiceError("找不到这张图片")
+        return row["mime"], bytes(row["data"])
+
+    def delete_weekly_image(self, image_id: int, actor: tuple[str, str] = ("", "")) -> dict:
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT i.id, i.conclusion_id, c.week_start, c.first_day, c.last_day, c.body
+                FROM weekly_images i JOIN weekly_conclusions c ON c.id = i.conclusion_id
+                WHERE i.id = ?
+                """,
+                (image_id,),
+            ).fetchone()
+            if row is None:
+                raise ServiceError("找不到这张图片")
+            conn.execute("DELETE FROM weekly_images WHERE id = ?", (image_id,))
+            left = conn.execute(
+                "SELECT COUNT(*) AS n FROM weekly_images WHERE conclusion_id = ?", (row["conclusion_id"],)
+            ).fetchone()["n"]
+            if left == 0 and not (row["body"] or "").strip():
+                conn.execute("DELETE FROM weekly_conclusions WHERE id = ?", (row["conclusion_id"],))
+                self._log(conn, actor, "撤回", "", "", f"撤回 {row['first_day']} 至 {row['last_day']} 的周结论", subject="周结论")
+            else:
+                conn.execute(
+                    "UPDATE weekly_conclusions SET updated_at = ? WHERE id = ?",
+                    (now_iso(), row["conclusion_id"]),
+                )
+                self._log(conn, actor, "修改", "", "", f"删掉 {row['first_day']} 至 {row['last_day']} 周结论里的一张图", subject="周结论")
+            week_start = row["week_start"]
+        return self.get_weekly_conclusion(week_start)
+
+    def clear_weekly_conclusion(self, week_start: str, actor: tuple[str, str] = ("", "")) -> dict:
+        week = self._week_of(week_start)
+        with self.db.session() as conn:
+            row = conn.execute("SELECT * FROM weekly_conclusions WHERE week_start = ?", (week["week_start"],)).fetchone()
+            if row is None:
+                return self.get_weekly_conclusion(week["week_start"])
+            conn.execute("DELETE FROM weekly_images WHERE conclusion_id = ?", (row["id"],))
+            conn.execute("DELETE FROM weekly_conclusions WHERE id = ?", (row["id"],))
+            self._log(conn, actor, "撤回", "", "", f"撤回 {week['first_day']} 至 {week['last_day']} 的周结论", subject="周结论")
+        return self.get_weekly_conclusion(week["week_start"])
+
+    def _week_of(self, value: str) -> dict:
+        day = parse_day(value)
+        week = trading_week(day)
+        if week is None:
+            raise ServiceError("这一周没有交易日")
+        return week

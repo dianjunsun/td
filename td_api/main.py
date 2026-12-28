@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -130,6 +130,18 @@ class WeeklyIn(BaseModel):
     exposure_note: str = ""
     correlation_note: str = ""
     decision: str
+
+
+class WeeklyConclusionIn(BaseModel):
+    body: str = ""
+    owner_id: str = ""
+
+
+class WeeklyImageIn(BaseModel):
+    filename: str = "image"
+    mime: str = ""
+    data: str
+    owner_id: str = ""
 
 
 class AuthIn(BaseModel):
@@ -688,6 +700,42 @@ def create_app() -> FastAPI:
     @app.post("/api/reviews/weekly")
     def weekly(request: Request, body: WeeklyIn):
         return svc(request).add_weekly(body.model_dump())
+
+    @app.get("/api/weekly")
+    def weekly_list(request: Request, as_of: str | None = None, owner_id: str = ""):
+        _user, service = open_book(request, owner_id)
+        return service.list_weekly_conclusions(parse_day(as_of) if as_of else None)
+
+    @app.get("/api/weekly/images/{image_id}")
+    def weekly_image_get(request: Request, image_id: int, owner_id: str = ""):
+        _user, service = open_book(request, owner_id)
+        mime, data = service.weekly_image(image_id)
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "no-cache"})
+
+    @app.delete("/api/weekly/images/{image_id}")
+    def weekly_image_delete(request: Request, image_id: int, owner_id: str = ""):
+        user, service = open_book(request, owner_id)
+        return service.delete_weekly_image(image_id, actor=(user.id, user.username))
+
+    @app.get("/api/weekly/{week_start}")
+    def weekly_one(request: Request, week_start: str, owner_id: str = ""):
+        _user, service = open_book(request, owner_id)
+        return service.get_weekly_conclusion(week_start)
+
+    @app.put("/api/weekly/{week_start}")
+    def weekly_save(request: Request, week_start: str, body: WeeklyConclusionIn):
+        user, service = open_book(request, body.owner_id)
+        return service.save_weekly_conclusion(week_start, body.model_dump(), actor=(user.id, user.username))
+
+    @app.post("/api/weekly/{week_start}/images")
+    def weekly_image_add(request: Request, week_start: str, body: WeeklyImageIn):
+        user, service = open_book(request, body.owner_id)
+        return service.add_weekly_image(week_start, body.model_dump(), actor=(user.id, user.username))
+
+    @app.delete("/api/weekly/{week_start}")
+    def weekly_clear(request: Request, week_start: str, owner_id: str = ""):
+        user, service = open_book(request, owner_id)
+        return service.clear_weekly_conclusion(week_start, actor=(user.id, user.username))
 
     @app.post("/api/rule-notes")
     def rule_note(request: Request, body: NoteIn):
