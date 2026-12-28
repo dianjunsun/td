@@ -811,6 +811,10 @@ def test_trading_week_uses_the_first_and_last_session():
 def test_weekly_conclusion_keeps_text_and_image(client):
     listed = client.get("/api/weekly", params={"as_of": "2026-12-28"}).json()
     assert listed["current"]["week_start"] == "2026-12-28"
+    starts = [item["week_start"] for item in listed["weeks"]]
+    assert "2026-12-28" in starts
+    assert "2026-01-05" in starts
+    assert "2025-12-29" in starts
     saved = client.put("/api/weekly/2026-12-30", json={"body": "这周先看消费，仓位不加。"})
     assert saved.status_code == 200, saved.text
     assert saved.json()["week_start"] == "2026-12-28"

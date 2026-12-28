@@ -153,6 +153,18 @@ def recent_trading_weeks(day: date, count: int = 26) -> list[dict]:
     return weeks
 
 
+def trading_weeks_between(start: date, end: date) -> list[dict]:
+    weeks = []
+    monday = week_monday(start)
+    last = week_monday(end)
+    while monday <= last:
+        week = trading_week(monday)
+        if week and week["last_day"] >= start.isoformat() and week["first_day"] <= end.isoformat():
+            weeks.append(week)
+        monday += timedelta(days=7)
+    return weeks
+
+
 def closed_days() -> list[str]:
     return sorted(day.isoformat() for day in _CLOSED)
 

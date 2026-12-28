@@ -2,6 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import type { Gate } from "../App";
 import { api, apiBlob } from "../api";
 
+const PERIOD_KEY = "td-weekly-period";
+const FROM_KEY = "td-weekly-from";
+const TO_KEY = "td-weekly-to";
+const PERIODS = ["all", "4", "12", "26", "year", "custom"] as const;
+type WeekPeriod = typeof PERIODS[number];
+
 type Person = { id: string; username: string; admin: boolean };
 
 type WeekItem = {
@@ -29,6 +35,31 @@ function weekLabel(item: { first_day: string; last_day: string }) {
   return item.first_day === item.last_day ? item.first_day : `${item.first_day} 至 ${item.last_day}`;
 }
 
+function storedPeriod(): WeekPeriod {
+  const raw = localStorage.getItem(PERIOD_KEY) || "26";
+  return (PERIODS as readonly string[]).includes(raw) ? raw as WeekPeriod : "26";
+}
+
+function periodWindow(period: WeekPeriod, asOf: string, from: string, to: string, weeks: WeekItem[]) {
+  if (period === "all") return { from: "", to: "" };
+  if (period === "year") return { from: `${asOf.slice(0, 4)}-01-01`, to: `${asOf.slice(0, 4)}-12-31` };
+  if (period === "custom") return { from, to };
+  const count = Number(period);
+  const ordered = [...weeks].sort((a, b) => b.week_start.localeCompare(a.week_start));
+  const anchor = ordered.find((item) => asOf >= item.first_day && asOf <= item.last_day) || ordered[0];
+  if (!anchor) return { from: asOf, to: asOf };
+  const index = ordered.findIndex((item) => item.week_start === anchor.week_start);
+  const slice = ordered.slice(index, index + count);
+  const oldest = slice[slice.length - 1] || anchor;
+  return { from: oldest.first_day, to: anchor.last_day };
+}
+
+function overlaps(item: WeekItem, from: string, to: string) {
+  if (from && item.last_day < from) return false;
+  if (to && item.first_day > to) return false;
+  return true;
+}
+
 function readFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -47,6 +78,9 @@ export function WeeklyPage({ gate }: { gate: Gate }) {
   const [body, setBody] = useState("");
   const [urls, setUrls] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
+  const [period, setPeriod] = useState<WeekPeriod>(storedPeriod);
+  const [from, setFrom] = useState(() => localStorage.getItem(FROM_KEY) || "");
+  const [to, setTo] = useState(() => localStorage.getItem(TO_KEY) || "");
 
   async function loadList(nextOwner = owner, asOf = gate.asOf) {
     const params = new URLSearchParams();
@@ -107,8 +141,25 @@ export function WeeklyPage({ gate }: { gate: Gate }) {
     };
   }, [note, owner]);
 
+  const span = useMemo(() => periodWindow(period, gate.asOf, from, to, weeks), [period, gate.asOf, from, to, weeks]);
+  const shown = useMemo(() => weeks.filter((item) => overlaps(item, span.from, span.to)), [weeks, span]);
   const current = useMemo(() => weeks.find((item) => item.week_start === weekStart) || note, [weeks, weekStart, note]);
-  const index = weeks.findIndex((item) => item.week_start === weekStart);
+  const index = shown.findIndex((item) => item.week_start === weekStart);
+
+  function choosePeriod(next: WeekPeriod) {
+    localStorage.setItem(PERIOD_KEY, next);
+    setPeriod(next);
+  }
+
+  function chooseFrom(next: string) {
+    localStorage.setItem(FROM_KEY, next);
+    setFrom(next);
+  }
+
+  function chooseTo(next: string) {
+    localStorage.setItem(TO_KEY, next);
+    setTo(next);
+  }
 
   async function save() {
     if (!weekStart) return;
@@ -210,8 +261,27 @@ export function WeeklyPage({ gate }: { gate: Gate }) {
           ) : null}
         </div>
         <p className="hint">一周按沪深交易日来算，从这周第一个交易日到最后一个交易日。结论由人来写，可以配图。文字和图片都记在这本账里，备份时一起带走。</p>
+        <div className="filters">
+          <label>显示周期
+            <select value={period} onChange={(event) => choosePeriod(event.target.value as WeekPeriod)}>
+              <option value="all">全部</option>
+              <option value="4">近4周</option>
+              <option value="12">近12周</option>
+              <option value="26">近26周</option>
+              <option value="year">今年</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          {period === "custom" ? (
+            <>
+              <label>从<input type="date" value={from} onChange={(event) => chooseFrom(event.target.value)} /></label>
+              <label>到<input type="date" value={to} onChange={(event) => chooseTo(event.target.value)} /></label>
+            </>
+          ) : null}
+        </div>
+        <p className="hint">显示周期按交易周和这段时间是否重叠。近几周从当前日期所在的交易周往回数。上面的日期会跳到对应的交易周。</p>
         <div className="week-list">
-          {weeks.map((item) => (
+          {shown.length ? shown.map((item) => (
             <button
               key={item.week_start}
               type="button"
@@ -221,18 +291,18 @@ export function WeeklyPage({ gate }: { gate: Gate }) {
               <strong>{weekLabel(item)}</strong>
               <span>{item.filled ? (item.preview || `${item.image_count} 张图`) : "还没写"}</span>
             </button>
-          ))}
+          )) : <p className="hint">这段时间里没有交易周。</p>}
         </div>
       </section>
       <section className="card stack">
         <div className="top">
           <h2>{current ? weekLabel(current) : "本周结论"}</h2>
           <div className="row">
-            <button className="btn secondary" type="button" disabled={index < 0 || index >= weeks.length - 1} onClick={() => loadWeek(weeks[index + 1].week_start).catch((error) => gate.report(error))}>上一周</button>
-            <button className="btn secondary" type="button" disabled={index <= 0} onClick={() => loadWeek(weeks[index - 1].week_start).catch((error) => gate.report(error))}>下一周</button>
+            <button className="btn secondary" type="button" disabled={index < 0 || index >= shown.length - 1} onClick={() => loadWeek(shown[index + 1].week_start).catch((error) => gate.report(error))}>上一周</button>
+            <button className="btn secondary" type="button" disabled={index <= 0} onClick={() => loadWeek(shown[index - 1].week_start).catch((error) => gate.report(error))}>下一周</button>
           </div>
         </div>
-        <p className="hint">{note?.updated_at ? `上次保存 ${note.updated_at.replace("T", " ").slice(0, 16)}` : "这一周还没有结论。"} 上面的日期会跳到对应的交易周。</p>
+        <p className="hint">{note?.updated_at ? `上次保存 ${note.updated_at.replace("T", " ").slice(0, 16)}` : "这一周还没有结论。"}</p>
         <label>结论
           <textarea
             rows={10}

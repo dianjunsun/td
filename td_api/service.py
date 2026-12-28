@@ -16,8 +16,8 @@ from td_core.calendar import (
     is_trading_day,
     latest_trading_week,
     previous_trading_day,
-    recent_trading_weeks,
     trading_week,
+    trading_weeks_between,
 )
 from td_core.handbook import HANDBOOK
 from td_core.num import money, px, store_decimal
@@ -2452,7 +2452,11 @@ class Service:
     def list_weekly_conclusions(self, as_of: date | None = None) -> dict:
         day = as_of or today_sh()
         current = latest_trading_week(day)
-        weeks = {item["week_start"]: {**item, "filled": False, "updated_at": None, "preview": "", "image_count": 0} for item in recent_trading_weeks(day, 26)}
+        start = date(day.year - 1, 1, 1)
+        weeks = {
+            item["week_start"]: {**item, "filled": False, "updated_at": None, "preview": "", "image_count": 0}
+            for item in trading_weeks_between(start, day)
+        }
         with self.db.session() as conn:
             rows = conn.execute(
                 """
